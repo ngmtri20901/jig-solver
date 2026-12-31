@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+from typing import Literal
+from pydantic import BaseModel, Field, field_validator
+
+
+class HSVParams(BaseModel):
+    h_min: int = Field(default=85, ge=0, le=179)
+    h_max: int = Field(default=140, ge=0, le=179)
+    s_min: int = Field(default=60, ge=0, le=255)
+    v_min: int = Field(default=20, ge=0, le=255)
+
+
+class EdgeData(BaseModel):
+    edge_index: int = Field(ge=0, le=3)  # 0: Top, 1: Right, 2: Bottom, 3: Left
+    edge_type: int = Field(ge=-1, le=1)  # -1: Blank, 0: Flat, 1: Tab
+    length: float
+    curve: list[list[float]]  # 50x2 normalized coordinates
+    colors: list[list[float]]  # 50x3 CIELAB border samples
+
+
+class PieceRecord(BaseModel):
+    id: int
+    batch_id: int
+    crop_url: str
+    center_x: float
+    center_y: float
+    center_x_ratio: float
+    center_y_ratio: float
+    bbox: list[int]  # [x, y, w, h]
+    area: float
+    edges: list[EdgeData]  # length 4, ordered 0..3
+    mean_lab: list[float]
+    mean_hex: str
+
+
+class BatchRecord(BaseModel):
+    id: int
+    created_at: str
+    orig_url: str
+    annotated_url: str
+    width: int
+    height: int
+    scale_factor: float
+    hsv_params: HSVParams
+    piece_ids: list[int] = Field(default_factory=list)
+
+
+class LockedCell(BaseModel):
+    piece_id: int
+    rotation_deg: int = 0
+
+    @field_validator("rotation_deg")
+    @classmethod
+    def validate_rotation(cls, v: int) -> int:
+        if v not in (0, 90, 180, 270):
+            raise ValueError("rotation_deg must be one of 0, 90, 180, 270")
+        return v
+
+
+class CandidateItem(BaseModel):
+    piece_id: int
+    rotation_deg: int
+    score: float
+    is_best_buddy: bool = False
+
+
+class GridCell(BaseModel):
+    row: int
+    col: int
+    piece_id: int | None = None
+    rotation_deg: int = 0
+    confidence: Literal["high", "medium", "low"] = "low"
+    locked: bool = False
+    score: float | None = None
+    candidates: list[CandidateItem] = Field(default_factory=list)
+
+
+class SolveResponse(BaseModel):
+    rows: int
+    cols: int
+    cells: list[GridCell]
+    placed_count: int
+    total_pieces: int
+    locked_count: int
+    backtracks_used: int
+    elapsed_ms: float
+
+
+class PiecePatchRequest(BaseModel):
+    edge_types: list[int]
+
+    @field_validator("edge_types")
+    @classmethod
+    def validate_edge_types(cls, v: list[int]) -> list[int]:
+        if len(v) != 4 or any(t not in (-1, 0, 1) for t in v):
+            raise ValueError("edge_types must have length 4 with values in {-1, 0, 1}")
+        return v
+
+
+class LockGridRequest(BaseModel):
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    piece_id: int | None = None
+    rotation_deg: int = 0
+    locked: bool = True
+
+    @field_validator("rotation_deg")
+    @classmethod
+    def validate_rotation(cls, v: int) -> int:
+        if v not in (0, 90, 180, 270):
+            raise ValueError("rotation_deg must be one of 0, 90, 180, 270")
+        return v
+
+
+class SearchRequest(BaseModel):
+    top: int | None = Field(default=None, ge=-1, le=1)
+    right: int | None = Field(default=None, ge=-1, le=1)
+    bottom: int | None = Field(default=None, ge=-1, le=1)
+    left: int | None = Field(default=None, ge=-1, le=1)
+    target_hex: str | None = None
+    exclude_locked: bool = False
+
+
+class SearchResultItem(BaseModel):
+    piece_id: int
+    rotation_deg: int
+    edge_types: list[int]
+    color_distance: float | None = None
+
+
+class StateResponse(BaseModel):
+    batches: list[BatchRecord]
+    pieces: list[PieceRecord]
+    locked_grid: dict[str, LockedCell]
+    last_solve: SolveResponse | None = None
+
+
+class BatchUploadResponse(BaseModel):
+    batch: BatchRecord
+    new_pieces: list[PieceRecord]

@@ -2,25 +2,51 @@
 
 Công cụ web dạng PWA chạy trên mạng LAN hỗ trợ lắp ghép tự động ~100–150 mảnh ghép hình (jigsaw puzzle) thuộc vùng bầu trời chuyển màu (tông cam, vàng nhạt, trắng xám, rất ít họa tiết).
 
-## Bối cảnh & Ràng buộc thực tế
+## Kiến trúc
 
-- **Tối giản & thực dụng:** Ưu tiên độ chính xác của thuật toán xử lý ảnh và trải nghiệm thao tác 1 tay trên màn hình dọc Android (Chrome).
-- **Chạy LAN HTTP thường:** Mở trực tiếp trên điện thoại Android kết nối tới máy tính trong cùng Wi-Fi, không cần cấu hình HTTPS phức tạp.
-- **Chụp ảnh bằng Camera gốc:** Sử dụng thẻ `<input type="file" accept="image/*" capture="environment">` để gọi thẳng ứng dụng Camera gốc của Android.
-- **Tránh méo phối cảnh:** Trải mảnh ghép trên nền vải/giấy có màu tương phản mạnh (xanh dương đậm hoặc xanh lá đậm), chụp thành nhiều đợt (batch) khoảng 20–30 mảnh ở giữa khung hình.
+- **Backend (`backend/`):** Python 3.11+, FastAPI, Uvicorn (`0.0.0.0:8000`), OpenCV (`opencv-python-headless`), NumPy, SciPy, Pillow.
+  - `app/segmentation.py`: Tách mảnh bằng HSV + Morphology + chuẩn hóa tỉ lệ `scale_factor` về cạnh chuẩn `200.0`.
+  - `app/features.py`: Co lõi (Mask Erosion) tìm 4 góc, xoay thẳng mảnh, cắt 4 cạnh theo chiều kim đồng hồ, resample `50` điểm đường cong & lấy màu viền CIELAB.
+  - `app/matcher.py`: Ma trận chi phí `0.7 * norm_shape + 0.3 * norm_color` và thưởng Best Buddies `×0.75`.
+  - `app/solver.py`: Beam Search (width=5) hàng viền trên cùng, lấp lưới 2D theo ràng buộc đa cạnh, quay lui giới hạn (tối đa 30 bước) và tìm kiếm thủ công Tab 4.
+  - `app/storage.py`: Lưu trữ bền vững toàn bộ ảnh & trạng thái vào `./session_data/`.
+- **Frontend (`frontend/`):** React + Vite + TypeScript + Tailwind CSS (PWA 4 tab thao tác 1 tay cho Android Chrome).
 
-## Quy trình vận hành (5 bước)
+## Cài đặt lần đầu
 
-1. **Quét theo đợt & Gom vào bộ nhớ chung (Batch Ingestion):** Chụp 4–5 ảnh khay mảnh; hệ thống tách từng mảnh khỏi nền, chuẩn hóa tỉ lệ kích thước giữa các đợt, gán mã `#ID` duy nhất toàn cục (`#1`, `#2`, ..., `#N`) và lưu xuống ổ đĩa để tắt server bật lại không mất dữ liệu.
-2. **Kiểm tra & Dọn nhiễu (Visual Verification):** Trả về ảnh gốc từng đợt có vẽ viền và in số `#ID` lớn đè lên từng mảnh để đối chiếu bằng mắt trên bàn; cho phép xóa contour nhiễu hoặc sửa tay kiểu cạnh nếu nhận nhầm.
-3. **Trích xuất đặc trưng & Lập ma trận khớp (Feature & Matrix):** Trích xuất hình dáng đường cong 4 cạnh và dải màu viền của toàn bộ mảnh trong pool, sau đó tính ma trận độ khớp giữa mọi cặp cạnh có thể ghép với nhau.
-4. **Tự động lắp ghép ra bản đồ lưới (Auto-Assembly):** Ghép hàng viền thẳng trên cùng trước, sau đó lấp dần xuống các hàng dưới theo ràng buộc đồng thời nhiều cạnh; xuất bản đồ lưới 2D hiển thị từng mảnh đã xoay đúng chiều kèm mức độ tin cậy:
-   - **Xanh:** rất chắc chắn
-   - **Vàng:** phân vân
-   - **Đỏ:** khó
-5. **Lắp ngoài đời & Chốt điểm neo (Human-in-the-loop):** Đối chiếu `#ID` trên bàn để lắp thật; ô khớp bấm **Chốt (Lock)**, ô đoán sai đổi sang ứng viên `#2`/`#3` rồi bấm **Chạy lại Solver** để tính lại phần còn lại dựa trên các ô đã chốt.
+```powershell
+# Backend
+cd backend
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
 
-## Trạng thái dự án
+# Frontend
+cd ..\frontend
+npm install
+```
 
-- [x] Khởi tạo repository, `.gitignore`, `.gitattributes`, `README.md`
-- [ ] Chờ đặc tả công nghệ & thiết kế màn hình (Prompt 2)
+## 2 lệnh chạy ứng dụng
+
+Mở **2 cửa sổ terminal** song song:
+
+1. **Chạy Backend (cổng `8000`):**
+   ```powershell
+   cd backend; .\.venv\Scripts\uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+   ```
+2. **Chạy Frontend PWA (cổng `5173`):**
+   ```powershell
+   cd frontend; npm run dev
+   ```
+
+## Kết nối từ điện thoại Android
+
+1. Xem IP mạng LAN của máy tính (chạy `ipconfig`, lấy dòng `IPv4 Address`, ví dụ `192.168.1.15`).
+2. Đảm bảo điện thoại và máy tính dùng **cùng Wi-Fi**.
+3. Mở Chrome trên Android và truy cập: `http://<IP-MAY-TINH>:5173` (ví dụ `http://192.168.1.15:5173`).
+4. (Tuỳ chọn) Bấm menu 3 chấm của Chrome → **Thêm vào màn hình chính** để ghim app PWA.
+
+## Kiểm thử Backend
+
+```powershell
+cd backend; .\.venv\Scripts\pytest tests/test_pipeline.py -v
+```
