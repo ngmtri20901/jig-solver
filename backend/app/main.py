@@ -22,6 +22,10 @@ from .auth import (
 
 from .models import (
     BatchUploadResponse,
+    BoardAnalyzeRequest,
+    BoardCellsPatchRequest,
+    BoardContextState,
+    BoardFrontierPatchRequest,
     ClusterRecord,
     CreateClusterRequest,
     HSVParams,
@@ -254,6 +258,52 @@ def remove_reference_board() -> dict[str, bool]:
     return {"deleted": deleted}
 
 
+@app.post("/api/board/progress", response_model=BoardContextState)
+async def upload_progress_board(file: UploadFile = File(...)) -> BoardContextState:
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="File ảnh trống")
+    try:
+        img_bgr = decode_and_orient_image(image_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Không đọc được ảnh: {exc}") from exc
+    return store.set_progress_board(img_bgr)
+
+
+@app.delete("/api/board/progress", response_model=BoardContextState)
+def remove_progress_board() -> BoardContextState:
+    return store.delete_progress_board()
+
+
+@app.post("/api/board/auto-align")
+def auto_align_board() -> dict[str, object]:
+    corners = store.auto_align_board()
+    return {"matched": corners is not None, "corners": corners}
+
+
+@app.post("/api/board/analyze", response_model=BoardContextState)
+def analyze_board(req: BoardAnalyzeRequest) -> BoardContextState:
+    try:
+        return store.analyze_board(req)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/board/cells", response_model=BoardContextState)
+def patch_board_cells(req: BoardCellsPatchRequest) -> BoardContextState:
+    return store.patch_board_cells(req)
+
+
+@app.patch("/api/board/frontier", response_model=BoardContextState)
+def patch_board_frontier(req: BoardFrontierPatchRequest) -> BoardContextState:
+    try:
+        return store.patch_board_frontier(req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.post("/api/solve", response_model=SolveResponse)
 def run_solver(req: SolveRequest | None = None) -> SolveResponse:
     state = store.get_state()
@@ -268,6 +318,10 @@ def run_solver(req: SolveRequest | None = None) -> SolveResponse:
         w_color=r.w_color,
         length_tol=r.length_tol,
         beam_width=r.beam_width,
+        board_context=state.board_context,
+        w_ref=r.w_ref,
+        w_frontier=r.w_frontier,
+        strict_frontier_types=r.strict_frontier_types,
     )
     store.save_solve(result)
     return result

@@ -1,6 +1,8 @@
 import type {
   AuthStatus,
   BatchUploadResponse,
+  BoardAnalyzeRequest,
+  BoardContextState,
   ClusterMember,
   ClusterRecord,
   LockedCell,
@@ -200,5 +202,63 @@ export async function uploadReferenceBoard(
 export async function deleteReferenceBoard(): Promise<{ deleted: boolean }> {
   return handleJson<{ deleted: boolean }>(
     await fetch('/api/reference-board', { method: 'DELETE' })
+  )
+}
+
+export async function uploadProgressBoard(file: File): Promise<BoardContextState> {
+  const form = new FormData()
+  form.append('file', file)
+  return handleJson<BoardContextState>(
+    await fetch('/api/board/progress', { method: 'POST', body: form })
+  )
+}
+
+export async function deleteProgressBoard(): Promise<BoardContextState> {
+  return handleJson<BoardContextState>(
+    await fetch('/api/board/progress', { method: 'DELETE' })
+  )
+}
+
+export async function autoAlignBoard(): Promise<{
+  matched: boolean
+  corners: number[][] | null
+}> {
+  return handleJson(await fetch('/api/board/auto-align', { method: 'POST' }))
+}
+
+export async function analyzeBoard(req: BoardAnalyzeRequest): Promise<BoardContextState> {
+  return handleJson<BoardContextState>(
+    await fetch('/api/board/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    })
+  )
+}
+
+export async function patchBoardCells(
+  updates: { row: number; col: number; state: 'occupied' | 'hole' | 'ignored' }[]
+): Promise<BoardContextState> {
+  return handleJson<BoardContextState>(
+    await fetch('/api/board/cells', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ updates }),
+    })
+  )
+}
+
+export async function patchBoardFrontier(params: {
+  row: number
+  col: number
+  direction: number
+  expected_piece_edge_type: number
+}): Promise<BoardContextState> {
+  return handleJson<BoardContextState>(
+    await fetch('/api/board/frontier', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    })
   )
 }

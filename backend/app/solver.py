@@ -9,6 +9,8 @@ import numpy as np
 from .features import hex_to_lab
 from .matcher import build_cost_matrix
 from .models import (
+    BoardContextState,
+    BoardFrontierEdge,
     CandidateItem,
     ClusterRecord,
     GridCell,
@@ -460,16 +462,551 @@ def _solve_top_row_beam(
     return chosen_seq, width
 
 
+def _solve_board_hole(
+    pieces: list[PieceRecord],
+    pieces_by_id: dict[int, PieceRecord],
+    locks: dict[tuple[int, int], LockedCell],
+    raw_locks_count: int,
+    free_clusters: list[ClusterRecord],
+    free_cluster_pids: set[int],
+    cost_matrix: np.ndarray,
+    best_buddies: np.ndarray,
+    edge_to_idx: dict[tuple[int, int], int],
+    board_context: BoardContextState,
+    w_shape: float,
+    w_color: float,
+    w_ref: float,
+    w_frontier: float,
+    strict_frontier_types: bool,
+    t0: float,
+) -> SolveResponse:
+    """
+    Wavefront (Most-Constrained-First + Best-First Margin) Solver for filling
+    holes in an incomplete photographed puzzle board using:
+    1. Pairwise piece-to-piece cost (matcher.build_cost_matrix).
+    2. Frontier boundary curve + CIELAB color + tab/blank type against occupied board edges.
+    3. Lighting-calibrated reference prior (mean LAB + 4-edge directional gradient).
+    4. Configurable outer_borders flat-edge constraints.
+    """
+    rows = board_context.grid_rows
+    cols = board_context.grid_cols
+    outer = board_context.outer_borders
+    total_pieces = len(pieces)
+
+    hole_set: set[tuple[int, int]] = set()
+    occupied_set: set[tuple[int, int]] = set()
+    ignored_set: set[tuple[int, int]] = set()
+    for r in range(rows):
+        row_st = board_context.cell_states[r] if r < len(board_context.cell_states) else []
+        for c in range(cols):
+            st = row_st[c] if c < len(row_st) else "occupied"
+            if st == "hole":
+                hole_set.add((r, c))
+            elif st == "ignored":
+                ignored_set.add((r, c))
+            else:
+                occupied_set.add((r, c))
+
+    # Precompute piece mean LAB and per-edge mean LAB (4x3)
+    p_idx_map = {p.id: i for i, p in enumerate(pieces)}
+    n_p = len(pieces)
+    p_mean_labs = np.array([p.mean_lab for p in pieces], dtype=np.float64)
+    p_edge_labs = np.zeros((n_p, 4, 3), dtype=np.float64)
+    for i, p in enumerate(pieces):
+        for e in p.edges:
+            if e.colors:
+                p_edge_labs[i, e.edge_index] = np.mean(np.asarray(e.colors, dtype=np.float64), axis=0)
+            else:
+                p_edge_labs[i, e.edge_index] = p_mean_labs[i]
+
+    # Precompute normalized reference prior cost: (r, c) -> np.ndarray(n_p, 4)
+    ref_cost_raw: dict[tuple[int, int], np.ndarray] = {}
+    all_ref_vals: list[np.ndarray] = []
+    if w_ref > 1e-6 and board_context.cell_priors:
+        for pr in board_context.cell_priors:
+            pos = (pr.row, pr.col)
+            if pos not in hole_set or len(pr.ref_mean_lab) != 3 or len(pr.ref_edge_lab) != 4:
+                continue
+            r_mean = np.asarray(pr.ref_mean_lab, dtype=np.float64)
+            r_edges = np.asarray(pr.ref_edge_lab, dtype=np.float64)  # (4, 3)
+            mean_d = np.linalg.norm(p_mean_labs - r_mean[None, :], axis=1)  # (n_p,)
+            mat = np.zeros((n_p, 4), dtype=np.float64)
+            for ri, rot in enumerate(ROTATIONS):
+                edge_sum = np.zeros(n_p, dtype=np.float64)
+                for d in range(4):
+                    oe = orig_edge(d, rot)
+                    edge_sum += np.linalg.norm(p_edge_labs[:, oe, :] - r_edges[d][None, :], axis=1)
+                mat[:, ri] = 0.4 * mean_d + 0.6 * (edge_sum * 0.25)
+            ref_cost_raw[pos] = mat
+            all_ref_vals.append(mat.ravel())
+
+    ref_cost_norm: dict[tuple[int, int], np.ndarray] = {}
+    if all_ref_vals:
+        concat_ref = np.concatenate(all_ref_vals)
+        ref_std = float(np.std(concat_ref))
+        if ref_std < 1e-6:
+            ref_std = float(np.mean(concat_ref)) if float(np.mean(concat_ref)) > 1e-6 else 1.0
+        for pos, mat in ref_cost_raw.items():
+            ref_cost_norm[pos] = mat / ref_std
+
+    # Precompute frontier cost: (r, c, d) -> np.ndarray(n_p, 4)
+    frontier_by_cell: dict[tuple[int, int], list[BoardFrontierEdge]] = {}
+    for fe in board_context.frontier_edges:
+        pos = (fe.row, fe.col)
+        if pos in hole_set:
+            frontier_by_cell.setdefault(pos, []).append(fe)
+
+    w_sum = float(w_shape) + float(w_color)
+    ws = float(w_shape) / w_sum if w_sum > 1e-9 else 0.7
+    wc = float(w_color) / w_sum if w_sum > 1e-9 else 0.3
+
+    f_raw_shape: dict[tuple[int, int, int], np.ndarray] = {}
+    f_raw_color: dict[tuple[int, int, int], np.ndarray] = {}
+    f_type_pen: dict[tuple[int, int, int], np.ndarray] = {}
+    f_conf: dict[tuple[int, int, int], float] = {}
+    shape_samples: list[float] = []
+    color_samples: list[float] = []
+
+    for fe in board_context.frontier_edges:
+        key = (fe.row, fe.col, fe.direction)
+        if (fe.row, fe.col) not in hole_set:
+            continue
+        has_geom = len(fe.curve) == 50 and len(fe.colors) == 50
+        f_curve_rev: np.ndarray | None = None
+        f_col_rev: np.ndarray | None = None
+        if has_geom:
+            fc = np.asarray(fe.curve, dtype=np.float64)[::-1].copy()
+            fc[:, 0] = fe.length - fc[:, 0]
+            fc[:, 1] = -fc[:, 1]
+            f_curve_rev = fc
+            f_col_rev = np.asarray(fe.colors, dtype=np.float64)[::-1]
+
+        s_mat = np.full((n_p, 4), np.inf, dtype=np.float64)
+        c_mat = np.full((n_p, 4), np.inf, dtype=np.float64)
+        t_mat = np.zeros((n_p, 4), dtype=np.float64)
+
+        for pi, p in enumerate(pieces):
+            e_by_idx = {e.edge_index: e for e in p.edges}
+            for ri, rot in enumerate(ROTATIONS):
+                pe = e_by_idx[orig_edge(fe.direction, rot)]
+                if pe.is_internal or pe.edge_type == 0:
+                    t_mat[pi, ri] = INF
+                    continue
+                if fe.expected_piece_edge_type != 0 and pe.edge_type != fe.expected_piece_edge_type:
+                    t_mat[pi, ri] = INF if strict_frontier_types else 4.0
+                if has_geom and f_curve_rev is not None and f_col_rev is not None and math.isfinite(t_mat[pi, ri]):
+                    pc = np.asarray(pe.curve, dtype=np.float64)
+                    pcol = np.asarray(pe.colors, dtype=np.float64)
+                    if pc.shape == f_curve_rev.shape and pcol.shape == f_col_rev.shape:
+                        ds = float(np.sqrt(np.mean(np.sum((pc - f_curve_rev) ** 2, axis=1))))
+                        dc = float(np.mean(np.linalg.norm(pcol - f_col_rev, axis=1)))
+                        s_mat[pi, ri] = ds
+                        c_mat[pi, ri] = dc
+                        shape_samples.append(ds)
+                        color_samples.append(dc)
+
+        f_raw_shape[key] = s_mat
+        f_raw_color[key] = c_mat
+        f_type_pen[key] = t_mat
+        f_conf[key] = float(fe.confidence)
+
+    f_std_s = float(np.std(shape_samples)) if shape_samples else 1.0
+    if f_std_s < 1e-6:
+        f_std_s = float(np.mean(shape_samples)) if (shape_samples and float(np.mean(shape_samples)) > 1e-6) else 1.0
+    f_std_c = float(np.std(color_samples)) if color_samples else 1.0
+    if f_std_c < 1e-6:
+        f_std_c = float(np.mean(color_samples)) if (color_samples and float(np.mean(color_samples)) > 1e-6) else 1.0
+
+    frontier_cost_mat: dict[tuple[int, int, int], np.ndarray] = {}
+    for key in f_type_pen:
+        t_mat = f_type_pen[key]
+        s_mat = f_raw_shape[key]
+        c_mat = f_raw_color[key]
+        conf_w = f_conf[key]
+        out_m = t_mat.copy()
+        geom_ok = np.isfinite(t_mat) & np.isfinite(s_mat) & np.isfinite(c_mat)
+        out_m[geom_ok] += conf_w * (ws * (s_mat[geom_ok] / f_std_s) + wc * (c_mat[geom_ok] / f_std_c))
+        frontier_cost_mat[key] = out_m
+
+    def outer_flat_ok(r: int, c: int, et: list[int], ei: list[bool]) -> bool:
+        if r == 0 and outer.top:
+            if ei[0] or et[0] != 0:
+                return False
+        elif (not ei[0]) and et[0] == 0:
+            return False
+
+        if r == rows - 1 and outer.bottom:
+            if ei[2] or et[2] != 0:
+                return False
+        elif (not ei[2]) and et[2] == 0:
+            return False
+
+        if c == 0 and outer.left:
+            if ei[3] or et[3] != 0:
+                return False
+        elif (not ei[3]) and et[3] == 0:
+            return False
+
+        if c == cols - 1 and outer.right:
+            if ei[1] or et[1] != 0:
+                return False
+        elif (not ei[1]) and et[1] == 0:
+            return False
+        return True
+
+    def count_outer_edges(r: int, c: int) -> int:
+        cnt = 0
+        if r == 0 and outer.top:
+            cnt += 1
+        if r == rows - 1 and outer.bottom:
+            cnt += 1
+        if c == 0 and outer.left:
+            cnt += 1
+        if c == cols - 1 and outer.right:
+            cnt += 1
+        return cnt
+
+    placed: dict[tuple[int, int], tuple[int, int]] = {}
+    used_ids: set[int] = set()
+    cell_meta: dict[tuple[int, int], GridCell] = {}
+
+    for pos, lk in locks.items():
+        r, c = pos
+        if 0 <= r < rows and 0 <= c < cols:
+            placed[pos] = (lk.piece_id, lk.rotation_deg)
+            used_ids.add(lk.piece_id)
+            cell_meta[pos] = GridCell(
+                row=r,
+                col=c,
+                piece_id=lk.piece_id,
+                rotation_deg=lk.rotation_deg,
+                confidence="high",
+                locked=True,
+                score=0.0,
+                cell_status="piece",
+                candidates=[
+                    CandidateItem(
+                        piece_id=lk.piece_id,
+                        rotation_deg=lk.rotation_deg,
+                        score=0.0,
+                        is_best_buddy=True,
+                    )
+                ],
+            )
+
+    PlacementAction = tuple[float, int, int, bool, float, list[tuple[int, int, int, int]]]
+
+    def evaluate_hole(
+        r: int, c: int, cur_placed: dict[tuple[int, int], tuple[int, int]], cur_used: set[int]
+    ) -> tuple[list[PlacementAction], int]:
+        nbs = []
+        for d_self, d_nb, dr, dc in ((0, 2, -1, 0), (1, 3, 0, 1), (2, 0, 1, 0), (3, 1, 0, -1)):
+            np_pos = (r + dr, c + dc)
+            if np_pos in cur_placed:
+                nbs.append((d_self, d_nb, np_pos[0], np_pos[1]))
+        f_edges = frontier_by_cell.get((r, c), [])
+        r_mat = ref_cost_norm.get((r, c))
+
+        actions: list[PlacementAction] = []
+        # 1. Single unclustered pieces
+        for pid, p in pieces_by_id.items():
+            if pid in cur_used or pid in free_cluster_pids:
+                continue
+            pi = p_idx_map[pid]
+            for ri, rot in enumerate(ROTATIONS):
+                et = _rotated_edge_types(p, rot)
+                ei = _rotated_edge_internal(p, rot)
+                if not outer_flat_ok(r, c, et, ei):
+                    continue
+                total_c = 0.0
+                valid = True
+                any_bb = False
+                max_edge_c = 0.0
+                for d_self, d_nb, nr, nc in nbs:
+                    nb_pid, nb_rot = cur_placed[(nr, nc)]
+                    e_self = edge_to_idx[(pid, orig_edge(d_self, rot))]
+                    e_nb = edge_to_idx[(nb_pid, orig_edge(d_nb, nb_rot))]
+                    cv = float(cost_matrix[e_self, e_nb])
+                    if not math.isfinite(cv):
+                        valid = False
+                        break
+                    total_c += cv
+                    if cv > max_edge_c:
+                        max_edge_c = cv
+                    if bool(best_buddies[e_self, e_nb]):
+                        any_bb = True
+                if not valid:
+                    continue
+                for fe in f_edges:
+                    fc = float(frontier_cost_mat[(r, c, fe.direction)][pi, ri])
+                    if not math.isfinite(fc):
+                        valid = False
+                        break
+                    fc_w = w_frontier * fc
+                    total_c += fc_w
+                    if fc_w > max_edge_c:
+                        max_edge_c = fc_w
+                if not valid:
+                    continue
+                if r_mat is not None:
+                    total_c += w_ref * float(r_mat[pi, ri])
+                actions.append((total_c, pid, rot, any_bb, max_edge_c, [(r, c, pid, rot)]))
+
+        # 2. Free-floating rigid clusters inside hole_set
+        for cl in free_clusters:
+            cl_pids = {m.piece_id for m in cl.members}
+            if cl_pids & cur_used:
+                continue
+            for g_rot in ROTATIONS:
+                rel_members = _rotated_cluster_members(cl, g_rot)
+                abs_members = [(r + dr, c + dc, pid, rot) for dr, dc, pid, rot in rel_members]
+                m_pos_set = {(ar, ac) for ar, ac, _, _ in abs_members}
+                fits = True
+                for ar, ac, _, _ in abs_members:
+                    if (ar, ac) not in hole_set or (ar, ac) in cur_placed:
+                        fits = False
+                        break
+                if not fits:
+                    continue
+                total_c = 0.0
+                touching = 0
+                any_bb = False
+                max_edge_c = 0.0
+                valid = True
+                for ar, ac, pid, rot in abs_members:
+                    p = pieces_by_id[pid]
+                    pi = p_idx_map[pid]
+                    ri = ROTATIONS.index(rot)
+                    et = _rotated_edge_types(p, rot)
+                    ei = _rotated_edge_internal(p, rot)
+                    if not outer_flat_ok(ar, ac, et, ei):
+                        valid = False
+                        break
+                    for d_self, d_nb, dr, dc in ((0, 2, -1, 0), (1, 3, 0, 1), (2, 0, 1, 0), (3, 1, 0, -1)):
+                        nb_pos = (ar + dr, ac + dc)
+                        if nb_pos in m_pos_set:
+                            continue
+                        if nb_pos in cur_placed:
+                            nb_pid, nb_rot = cur_placed[nb_pos]
+                            e_self = edge_to_idx[(pid, orig_edge(d_self, rot))]
+                            e_nb = edge_to_idx[(nb_pid, orig_edge(d_nb, nb_rot))]
+                            cv = float(cost_matrix[e_self, e_nb])
+                            if not math.isfinite(cv):
+                                valid = False
+                                break
+                            total_c += cv
+                            touching += 1
+                            if cv > max_edge_c:
+                                max_edge_c = cv
+                            if bool(best_buddies[e_self, e_nb]):
+                                any_bb = True
+                    if not valid:
+                        break
+                    for fe in frontier_by_cell.get((ar, ac), []):
+                        fc = float(frontier_cost_mat[(ar, ac, fe.direction)][pi, ri])
+                        if not math.isfinite(fc):
+                            valid = False
+                            break
+                        total_c += w_frontier * fc
+                        touching += 1
+                    if not valid:
+                        break
+                    rm = ref_cost_norm.get((ar, ac))
+                    if rm is not None:
+                        total_c += w_ref * float(rm[pi, ri])
+                if not valid:
+                    continue
+                equiv = total_c / float(max(touching, 1)) * float(max(len(nbs) + len(f_edges), 1))
+                if touching >= 2:
+                    equiv *= 0.92
+                anchor_m = next((m for m in abs_members if m[0] == r and m[1] == c), abs_members[0])
+                actions.append((equiv, anchor_m[2], anchor_m[3], any_bb, max_edge_c, abs_members))
+
+        actions.sort(key=lambda x: x[0])
+        return actions, len(nbs) + len(f_edges)
+
+    # Wavefront filling loop with bounded backtracking
+    history: list[tuple[tuple[int, int], int, list[PlacementAction], list[tuple[int, int]], list[int]]] = []
+    tried_per_pos: dict[tuple[int, int], int] = {}
+    failed_empty: set[tuple[int, int]] = set()
+    backtracks_used = 0
+
+    while len(used_ids) < total_pieces:
+        open_holes = [pos for pos in hole_set if pos not in placed and pos not in failed_empty]
+        if not open_holes:
+            break
+
+        # Score constraint degree for every open hole (Most-Constrained-First)
+        scored_holes: list[tuple[float, tuple[int, int]]] = []
+        for r, c in open_holes:
+            n_nb = sum(1 for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)) if (r + dr, c + dc) in placed)
+            n_fr = len(frontier_by_cell.get((r, c), []))
+            n_out = count_outer_edges(r, c)
+            deg = 2.0 * n_nb + 1.5 * n_fr + 1.0 * n_out
+            scored_holes.append((deg, (r, c)))
+        scored_holes.sort(key=lambda x: (-x[0], x[1][0], x[1][1]))
+        top_holes = [pos for _, pos in scored_holes[:12]]
+
+        best_pick: tuple[float, float, tuple[int, int], list[PlacementAction], int] | None = None
+        dead_end_pos: tuple[int, int] | None = None
+        for pos in top_holes:
+            acts, n_constr = evaluate_hole(pos[0], pos[1], placed, used_ids)
+            start_ch = tried_per_pos.get(pos, 0)
+            if start_ch >= len(acts):
+                if dead_end_pos is None:
+                    dead_end_pos = pos
+                continue
+            s1 = acts[start_ch][0]
+            s2 = acts[start_ch + 1][0] if (start_ch + 1) < len(acts) else (s1 * 2.0 + 1.0)
+            margin = s2 / (abs(s1) + 1e-6)
+            if best_pick is None or (margin, -s1) > (best_pick[0], -best_pick[1]):
+                best_pick = (margin, s1, pos, acts, n_constr)
+
+        if best_pick is not None:
+            _, _, pos, acts, n_constr = best_pick
+            ch = tried_per_pos.get(pos, 0)
+            score, _, _, any_bb, max_edge_c, abs_members = acts[ch]
+            top5 = [
+                CandidateItem(piece_id=a[1], rotation_deg=a[2], score=round(a[0], 4), is_best_buddy=a[3])
+                for a in acts[ch : ch + 5]
+            ]
+            conf = _confidence_from_candidates(top5, n_constr, max_edge_c)
+            p_coords: list[tuple[int, int]] = []
+            p_pids: list[int] = []
+            for ar, ac, apid, arot in abs_members:
+                placed[(ar, ac)] = (apid, arot)
+                used_ids.add(apid)
+                p_coords.append((ar, ac))
+                p_pids.append(apid)
+                is_anchor = (ar == pos[0] and ac == pos[1])
+                cell_meta[(ar, ac)] = GridCell(
+                    row=ar,
+                    col=ac,
+                    piece_id=apid,
+                    rotation_deg=arot,
+                    confidence=conf if is_anchor else "high",
+                    locked=False,
+                    score=round(score, 4),
+                    cell_status="piece",
+                    candidates=top5
+                    if is_anchor
+                    else [
+                        CandidateItem(
+                            piece_id=apid,
+                            rotation_deg=arot,
+                            score=round(score, 4),
+                            is_best_buddy=any_bb,
+                        )
+                    ],
+                )
+            history.append((pos, ch, acts, p_coords, p_pids))
+            continue
+
+        # Dead end: bounded backtrack to nearest Medium/Low unlocked decision
+        bt_target = -1
+        if backtracks_used < MAX_BACKTRACKS:
+            for h_i in range(len(history) - 1, -1, -1):
+                h_pos, h_ch, h_acts, _, _ = history[h_i]
+                h_cell = cell_meta.get(h_pos)
+                if h_cell is None or h_cell.locked:
+                    continue
+                if h_cell.confidence in ("medium", "low") and (h_ch + 1) < min(len(h_acts), 3):
+                    bt_target = h_i
+                    break
+        if bt_target >= 0:
+            backtracks_used += 1
+            h_pos, h_ch, _, _, _ = history[bt_target]
+            for _ in range(len(history) - 1, bt_target - 1, -1):
+                p_pos, _, _, p_coords, p_pids = history.pop()
+                for pr, pc in p_coords:
+                    if (pr, pc) not in locks:
+                        placed.pop((pr, pc), None)
+                    cell_meta.pop((pr, pc), None)
+                for ppid in p_pids:
+                    used_ids.discard(ppid)
+                if p_pos != h_pos:
+                    tried_per_pos.pop(p_pos, None)
+            tried_per_pos[h_pos] = h_ch + 1
+            failed_empty.clear()
+            continue
+
+        if dead_end_pos is not None:
+            failed_empty.add(dead_end_pos)
+        else:
+            break
+
+    cells: list[GridCell] = []
+    placed_count = 0
+    for r in range(rows):
+        for c in range(cols):
+            pos = (r, c)
+            if pos in cell_meta:
+                cell = cell_meta[pos]
+                if cell.piece_id is not None:
+                    placed_count += 1
+                cells.append(cell)
+            elif pos in ignored_set:
+                cells.append(
+                    GridCell(
+                        row=r,
+                        col=c,
+                        piece_id=None,
+                        confidence="low",
+                        locked=False,
+                        cell_status="ignored",
+                    )
+                )
+            elif pos in occupied_set:
+                cells.append(
+                    GridCell(
+                        row=r,
+                        col=c,
+                        piece_id=None,
+                        confidence="high",
+                        locked=False,
+                        cell_status="occupied",
+                    )
+                )
+            else:
+                cells.append(
+                    GridCell(
+                        row=r,
+                        col=c,
+                        piece_id=None,
+                        confidence="low",
+                        locked=False,
+                        cell_status="empty",
+                    )
+                )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return SolveResponse(
+        rows=rows,
+        cols=cols,
+        cells=cells,
+        placed_count=placed_count,
+        total_pieces=total_pieces,
+        locked_count=raw_locks_count,
+        backtracks_used=backtracks_used,
+        elapsed_ms=round(elapsed_ms, 1),
+        mode_used="board_hole",
+    )
+
+
 def solve_puzzle(
     pieces: list[PieceRecord],
     locked_grid: dict[str, LockedCell],
-    mode: Literal["auto", "border_only", "grid_2d"] = "auto",
+    mode: Literal["auto", "border_only", "grid_2d", "board_hole"] = "auto",
     target_cols: int | None = None,
     clusters: list[ClusterRecord] | None = None,
     w_shape: float = 0.7,
     w_color: float = 0.3,
     length_tol: float = 0.12,
     beam_width: int = BEAM_WIDTH,
+    board_context: BoardContextState | None = None,
+    w_ref: float = 0.35,
+    w_frontier: float = 0.65,
+    strict_frontier_types: bool = False,
 ) -> SolveResponse:
     """
     Step 5: Global Auto-Assembly Solver with unified rigid Cluster support.
@@ -517,18 +1054,46 @@ def solve_puzzle(
         if any((not e.is_internal) and e.edge_type == 0 for e in p.edges)
     ]
 
+    has_valid_board = (
+        board_context is not None
+        and board_context.hole_count > 0
+        and len(board_context.cell_states) == board_context.grid_rows
+    )
+
     if mode == "auto":
         has_lower_locks = any(r > 0 for (r, _) in locks)
-        if (
+        if has_valid_board:
+            mode_used: Literal["border_only", "grid_2d", "board_hole"] = "board_hole"
+        elif (
             len(flat_piece_ids) >= 0.85 * float(total_pieces)
             and not has_lower_locks
             and target_cols is None
         ):
-            mode_used: Literal["border_only", "grid_2d"] = "border_only"
+            mode_used = "border_only"
         else:
             mode_used = "grid_2d"
     else:
         mode_used = mode
+
+    if mode_used == "board_hole" and has_valid_board and board_context is not None:
+        return _solve_board_hole(
+            pieces=pieces,
+            pieces_by_id=pieces_by_id,
+            locks=locks,
+            raw_locks_count=len(raw_locks),
+            free_clusters=free_clusters,
+            free_cluster_pids=free_cluster_pids,
+            cost_matrix=cost_matrix,
+            best_buddies=best_buddies,
+            edge_to_idx=edge_to_idx,
+            board_context=board_context,
+            w_shape=w_shape,
+            w_color=w_color,
+            w_ref=w_ref,
+            w_frontier=w_frontier,
+            strict_frontier_types=strict_frontier_types,
+            t0=t0,
+        )
 
     max_locked_col = max((c for (_, c) in locks), default=-1)
     max_locked_row = max((r for (r, _) in locks), default=-1)

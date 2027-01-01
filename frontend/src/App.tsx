@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Camera, Grid3X3, LayoutGrid, LogOut, Search } from 'lucide-react'
+import { Camera, Frame, Grid3X3, LayoutGrid, LogOut, Search } from 'lucide-react'
 import { fetchAuthMe, fetchState, logout } from './api'
 import { AssemblerTab } from './components/AssemblerTab'
+import { BoardTab } from './components/BoardTab'
 import { InspectorTab } from './components/InspectorTab'
 import { LoginScreen } from './components/LoginScreen'
 import { ScanTab } from './components/ScanTab'
@@ -10,13 +11,43 @@ import { TrayLocatorModal } from './components/TrayLocatorModal'
 import type {
   AuthStatus,
   BatchRecord,
+  BoardContextState,
   ClusterRecord,
   LockedCell,
   PieceRecord,
   SolveResponse,
 } from './types'
 
-type TabId = 'scan' | 'inspector' | 'assembler' | 'search'
+type TabId = 'scan' | 'inspector' | 'board' | 'assembler' | 'search'
+
+const DEFAULT_BOARD_CONTEXT: BoardContextState = {
+  reference_url: null,
+  reference_corners: [
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 1],
+  ],
+  progress_url: null,
+  progress_warped_url: null,
+  progress_mask_url: null,
+  progress_corners: [
+    [0, 0],
+    [1, 0],
+    [1, 1],
+    [0, 1],
+  ],
+  grid_rows: 25,
+  grid_cols: 40,
+  outer_borders: { top: true, right: true, bottom: true, left: true },
+  table_bg_samples: [],
+  bg_delta_e: 16,
+  cell_states: [],
+  frontier_edges: [],
+  cell_priors: [],
+  hole_count: 0,
+  occupied_count: 0,
+}
 
 export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null)
@@ -26,7 +57,7 @@ export default function App() {
   const [clusters, setClusters] = useState<ClusterRecord[]>([])
   const [lockedGrid, setLockedGrid] = useState<Record<string, LockedCell>>({})
   const [solveResult, setSolveResult] = useState<SolveResponse | null>(null)
-  const [referenceBoardUrl, setReferenceBoardUrl] = useState<string | null>(null)
+  const [boardContext, setBoardContext] = useState<BoardContextState>(DEFAULT_BOARD_CONTEXT)
   const [locatePiece, setLocatePiece] = useState<PieceRecord | null>(null)
   const [loadErr, setLoadErr] = useState<string | null>(null)
 
@@ -37,7 +68,12 @@ export default function App() {
       setPieces(st.pieces)
       setClusters(st.clusters ?? [])
       setLockedGrid(st.locked_grid)
-      setReferenceBoardUrl(st.reference_board_url ?? null)
+      setBoardContext(
+        st.board_context ?? {
+          ...DEFAULT_BOARD_CONTEXT,
+          reference_url: st.reference_board_url ?? null,
+        }
+      )
       if (st.last_solve) setSolveResult(st.last_solve)
       setLoadErr(null)
     } catch (ex) {
@@ -130,13 +166,7 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 overflow-hidden relative">
-        {tab === 'scan' && (
-          <ScanTab
-            batches={batches}
-            referenceBoardUrl={referenceBoardUrl}
-            onStateChanged={refreshState}
-          />
-        )}
+        {tab === 'scan' && <ScanTab batches={batches} onStateChanged={refreshState} />}
         {tab === 'inspector' && (
           <InspectorTab
             pieces={pieces}
@@ -147,11 +177,15 @@ export default function App() {
             onLocatePiece={(p) => setLocatePiece(p)}
           />
         )}
+        {tab === 'board' && (
+          <BoardTab boardContext={boardContext} onStateChanged={refreshState} />
+        )}
         {tab === 'assembler' && (
           <AssemblerTab
             pieces={pieces}
             lockedGrid={lockedGrid}
             solveResult={solveResult}
+            boardContext={boardContext}
             onStateChanged={refreshState}
             onSolveUpdated={(res) => setSolveResult(res)}
             onLocatePiece={(p) => setLocatePiece(p)}
@@ -165,9 +199,9 @@ export default function App() {
         )}
       </main>
 
-      {/* Bottom Navigation (4 Tabs for 1-hand Android use) */}
+      {/* Bottom Navigation (5 Tabs for 1-hand Android use) */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-900/95 backdrop-blur border-t border-slate-800 pb-safe">
-        <div className="grid grid-cols-4 h-16 max-w-lg mx-auto">
+        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto">
           <NavButton
             active={tab === 'scan'}
             label="Quét Khay"
@@ -179,6 +213,12 @@ export default function App() {
             label="Kho Mảnh"
             icon={<LayoutGrid className="w-5 h-5" />}
             onClick={() => setTab('inspector')}
+          />
+          <NavButton
+            active={tab === 'board'}
+            label="Bàn Ghép"
+            icon={<Frame className="w-5 h-5" />}
+            onClick={() => setTab('board')}
           />
           <NavButton
             active={tab === 'assembler'}

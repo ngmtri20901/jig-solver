@@ -231,6 +231,29 @@ def render_contact_sheet(
     return encode_jpeg(canvas, quality=quality)
 
 
+def _crop_warped_cell(
+    progress_warped_bgr: np.ndarray,
+    rows: int,
+    cols: int,
+    r: int,
+    c: int,
+    out_size: int,
+) -> np.ndarray | None:
+    if rows <= 0 or cols <= 0 or not (0 <= r < rows and 0 <= c < cols):
+        return None
+    wh, ww = progress_warped_bgr.shape[:2]
+    cw = ww / float(cols)
+    ch = wh / float(rows)
+    x0 = max(0, int(round(c * cw)))
+    y0 = max(0, int(round(r * ch)))
+    x1 = min(ww, int(round((c + 1) * cw)))
+    y1 = min(wh, int(round((r + 1) * ch)))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    crop = progress_warped_bgr[y0:y1, x0:x1]
+    return cv2.resize(crop, (out_size, out_size), interpolation=cv2.INTER_AREA)
+
+
 def render_candidate_previews_2x2(
     row: int,
     col: int,
@@ -239,6 +262,9 @@ def render_candidate_previews_2x2(
     pieces_by_id: dict[int, PieceRecord],
     load_rgba: LoadRgbaFn,
     quality: int = 85,
+    progress_warped_bgr: np.ndarray | None = None,
+    grid_rows: int = 0,
+    grid_cols: int = 0,
 ) -> bytes:
     """
     Render a 2x2 visual tie-breaker JPEG (960x960) showing top 4 candidates
@@ -324,7 +350,20 @@ def render_candidate_previews_2x2(
                 )
             else:
                 nb_cell = grid_lookup.get((row + dr, col + dc))
-                if nb_cell is None or nb_cell.piece_id is None:
+                if nb_cell is None:
+                    continue
+                if nb_cell.cell_status == "occupied" and progress_warped_bgr is not None:
+                    occ_crop = _crop_warped_cell(
+                        progress_warped_bgr, grid_rows, grid_cols, row + dr, col + dc, cell_step
+                    )
+                    if occ_crop is not None:
+                        half = cell_step // 2
+                        bx0, by0 = max(0, ncx - half), max(0, ncy - half)
+                        bx1, by1 = min(canvas.shape[1], bx0 + cell_step), min(canvas.shape[0], by0 + cell_step)
+                        canvas[by0:by1, bx0:bx1] = occ_crop[: by1 - by0, : bx1 - bx0]
+                        cv2.rectangle(canvas, (bx0, by0), (bx1, by1), BORDER_MUTED, 1)
+                    continue
+                if nb_cell.piece_id is None:
                     continue
                 p = pieces_by_id.get(nb_cell.piece_id)
                 if p is None:
@@ -359,6 +398,7 @@ def render_board_view(
     col_end: int | None = None,
     max_dim: int = 1400,
     quality: int = 85,
+    progress_warped_bgr: np.ndarray | None = None,
 ) -> bytes:
     """Render current solver grid (or sub-region) tightly with confidence borders and #ID."""
     if solve_res.rows <= 0 or solve_res.cols <= 0:
@@ -399,6 +439,15 @@ def render_board_view(
             cell = grid_lookup.get((rr, cc))
             cx = pad + (cc - c0) * cell_step + cell_step // 2
             cy = header_h + pad + (rr - r0) * cell_step + cell_step // 2
+            if cell is not None and cell.cell_status == "occupied" and progress_warped_bgr is not None:
+                occ_crop = _crop_warped_cell(
+                    progress_warped_bgr, solve_res.rows, solve_res.cols, rr, cc, cell_step
+                )
+                if occ_crop is not None:
+                    ox0 = pad + (cc - c0) * cell_step
+                    oy0 = header_h + pad + (rr - r0) * cell_step
+                    canvas[oy0 : oy0 + cell_step, ox0 : ox0 + cell_step] = occ_crop
+                continue
             if cell is not None and cell.piece_id is not None:
                 p = pieces_by_id.get(cell.piece_id)
                 if p is not None:
@@ -416,6 +465,9 @@ def render_board_view(
             y0 = header_h + pad + (rr - r0) * cell_step
             x1 = x0 + cell_step
             y1 = y0 + cell_step
+            if cell is not None and cell.cell_status == "occupied":
+                cv2.rectangle(canvas, (x0, y0), (x1, y1), BORDER_MUTED, 1)
+                continue
             if cell is None or cell.piece_id is None:
                 cv2.rectangle(canvas, (x0 + 2, y0 + 2), (x1 - 2, y1 - 2), BORDER_MUTED, 1)
                 _draw_outlined_text(canvas, f"{rr},{cc}", (x0 + 8, y0 + 22), 0.40, TEXT_MUTED, 1)

@@ -46,9 +46,23 @@ class _InterProcessFileLock:
                 finally:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
+from .board_context import (
+    auto_estimate_progress_corners,
+    build_wood_mask,
+    classify_grid_cells,
+    compute_reference_priors,
+    compute_warped_size,
+    extract_frontier_edges,
+    render_board_mask_overlay,
+    warp_quad,
+)
 from .features import extract_piece_features, extract_rect_cluster_features, measure_core_side
 from .models import (
     BatchRecord,
+    BoardAnalyzeRequest,
+    BoardCellsPatchRequest,
+    BoardContextState,
+    BoardFrontierPatchRequest,
     ClusterMember,
     ClusterRecord,
     CreateClusterRequest,
@@ -75,8 +89,15 @@ class SessionStore:
         self.base_dir = Path(base_dir or env_dir or "session_data").resolve()
         self.batches_dir = self.base_dir / "batches"
         self.pieces_dir = self.base_dir / "pieces"
+        self.board_dir = self.base_dir / "board"
         self.state_path = self.base_dir / "state.json"
         self.reference_path = self.base_dir / "reference_board.jpg"
+        self.board_ref_orig_path = self.board_dir / "reference_orig.jpg"
+        self.board_ref_warped_path = self.board_dir / "reference_warped.jpg"
+        self.board_prog_orig_path = self.board_dir / "progress_orig.jpg"
+        self.board_prog_warped_path = self.board_dir / "progress_warped.jpg"
+        self.board_prog_mask_path = self.board_dir / "progress_mask.png"
+        self.board_wood_mask_path = self.board_dir / "wood_mask.png"
         self._file_lock = _InterProcessFileLock(self.base_dir / "state.lock")
         self._lock = threading.Lock()
         self._last_mtime_ns: int = -1
@@ -87,6 +108,7 @@ class SessionStore:
         self.locked_grid: dict[str, LockedCell] = {}
         self.last_solve: SolveResponse | None = None
         self.reference_board_url: str | None = None
+        self.board_context: BoardContextState = BoardContextState()
         self.next_batch_id: int = 1
         self.next_piece_id: int = 1
         self.next_cluster_id: int = 1
@@ -98,6 +120,7 @@ class SessionStore:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self.batches_dir.mkdir(parents=True, exist_ok=True)
         self.pieces_dir.mkdir(parents=True, exist_ok=True)
+        self.board_dir.mkdir(parents=True, exist_ok=True)
 
     def _load_from_disk_locked(self) -> None:
         if not self.state_path.exists():
@@ -130,6 +153,14 @@ class SessionStore:
         last_s = raw.get("last_solve")
         self.last_solve = SolveResponse.model_validate(last_s) if last_s else None
         self.reference_board_url = raw.get("reference_board_url") or None
+        raw_bc = raw.get("board_context")
+        self.board_context = (
+            BoardContextState.model_validate(raw_bc) if raw_bc else BoardContextState()
+        )
+        if self.reference_board_url and not self.board_context.reference_url:
+            self.board_context.reference_url = self.reference_board_url
+        elif self.board_context.reference_url and not self.reference_board_url:
+            self.reference_board_url = self.board_context.reference_url
         self._last_mtime_ns = st.st_mtime_ns
 
     def _sync_from_disk_locked(self) -> None:
@@ -159,6 +190,7 @@ class SessionStore:
             "locked_grid": {k: v.model_dump() for k, v in self.locked_grid.items()},
             "last_solve": self.last_solve.model_dump() if self.last_solve else None,
             "reference_board_url": self.reference_board_url,
+            "board_context": self.board_context.model_dump(),
         }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -178,7 +210,15 @@ class SessionStore:
                 last_solve=self.last_solve,
                 clusters=sorted(self.clusters.values(), key=lambda x: x.id),
                 reference_board_url=self.reference_board_url,
+                board_context=self.board_context,
             )
+
+    def _get_ref_orig_path_locked(self) -> Path | None:
+        if self.board_ref_orig_path.exists():
+            return self.board_ref_orig_path
+        if self.reference_path.exists():
+            return self.reference_path
+        return None
 
     def set_reference_board(self, img_bgr: np.ndarray, max_dim: int = 1800) -> str:
         with self._lock, self._file_lock.acquire():
@@ -193,19 +233,281 @@ class SessionStore:
                     interpolation=cv2.INTER_AREA,
                 )
             cv2.imwrite(str(self.reference_path), img_bgr, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            cv2.imwrite(str(self.board_ref_orig_path), img_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
             ts = int(datetime.now(timezone.utc).timestamp() * 1000)
-            self.reference_board_url = f"/session_data/reference_board.jpg?v={ts}"
+            url = f"/session_data/reference_board.jpg?v={ts}"
+            self.reference_board_url = url
+            self.board_context.reference_url = url
             self._save_locked()
-            return self.reference_board_url
+            return url
 
     def delete_reference_board(self) -> bool:
         with self._lock, self._file_lock.acquire():
             self._sync_from_disk_locked()
-            existed = self.reference_path.exists() or self.reference_board_url is not None
+            existed = (
+                self.reference_path.exists()
+                or self.board_ref_orig_path.exists()
+                or self.reference_board_url is not None
+            )
             self.reference_path.unlink(missing_ok=True)
+            self.board_ref_orig_path.unlink(missing_ok=True)
+            self.board_ref_warped_path.unlink(missing_ok=True)
             self.reference_board_url = None
+            self.board_context.reference_url = None
+            self.board_context.cell_priors = []
             self._save_locked()
             return existed
+
+    def set_progress_board(self, img_bgr: np.ndarray, max_dim: int = 2400) -> BoardContextState:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            self.ensure_dirs()
+            h, w = img_bgr.shape[:2]
+            if max(h, w) > max_dim:
+                scale = max_dim / float(max(h, w))
+                img_bgr = cv2.resize(
+                    img_bgr,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            cv2.imwrite(str(self.board_prog_orig_path), img_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+            self.board_context.progress_url = f"/session_data/board/progress_orig.jpg?v={ts}"
+            # Reset derived artifacts until analyzed
+            self.board_context.progress_warped_url = None
+            self.board_context.progress_mask_url = None
+            self.board_context.cell_states = []
+            self.board_context.frontier_edges = []
+            self.board_context.cell_priors = []
+            self.board_context.hole_count = 0
+            self.board_context.occupied_count = 0
+            self.board_prog_warped_path.unlink(missing_ok=True)
+            self.board_prog_mask_path.unlink(missing_ok=True)
+            self.board_wood_mask_path.unlink(missing_ok=True)
+            self._save_locked()
+            return self.board_context
+
+    def delete_progress_board(self) -> BoardContextState:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            self.board_prog_orig_path.unlink(missing_ok=True)
+            self.board_prog_warped_path.unlink(missing_ok=True)
+            self.board_prog_mask_path.unlink(missing_ok=True)
+            self.board_wood_mask_path.unlink(missing_ok=True)
+            self.board_context.progress_url = None
+            self.board_context.progress_warped_url = None
+            self.board_context.progress_mask_url = None
+            self.board_context.table_bg_samples = []
+            self.board_context.cell_states = []
+            self.board_context.frontier_edges = []
+            self.board_context.cell_priors = []
+            self.board_context.hole_count = 0
+            self.board_context.occupied_count = 0
+            self._save_locked()
+            return self.board_context
+
+    def auto_align_board(self) -> list[list[float]] | None:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            ref_path = self._get_ref_orig_path_locked()
+            if ref_path is None or not self.board_prog_orig_path.exists():
+                return None
+            ref_bgr = cv2.imread(str(ref_path), cv2.IMREAD_COLOR)
+            prog_bgr = cv2.imread(str(self.board_prog_orig_path), cv2.IMREAD_COLOR)
+            if ref_bgr is None or prog_bgr is None:
+                return None
+            out_w, out_h, _ = compute_warped_size(
+                self.board_context.grid_rows, self.board_context.grid_cols
+            )
+            ref_warped = warp_quad(ref_bgr, self.board_context.reference_corners, out_w, out_h)
+            corners = auto_estimate_progress_corners(prog_bgr, ref_warped)
+            if corners is not None:
+                self.board_context.progress_corners = corners
+                self._save_locked()
+            return corners
+
+    def analyze_board(self, req: BoardAnalyzeRequest) -> BoardContextState:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            self.ensure_dirs()
+            if not self.board_prog_orig_path.exists():
+                raise FileNotFoundError("Chưa tải ảnh bàn đang xếp (board_progress)")
+            prog_bgr = cv2.imread(str(self.board_prog_orig_path), cv2.IMREAD_COLOR)
+            if prog_bgr is None:
+                raise ValueError("Không đọc được ảnh bàn đang xếp")
+
+            out_w, out_h, cell_px = compute_warped_size(req.grid_rows, req.grid_cols)
+            prog_warped = warp_quad(prog_bgr, req.progress_corners, out_w, out_h)
+            cv2.imwrite(str(self.board_prog_warped_path), prog_warped, [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+            ref_warped: np.ndarray | None = None
+            ref_path = self._get_ref_orig_path_locked()
+            if ref_path is not None:
+                ref_bgr = cv2.imread(str(ref_path), cv2.IMREAD_COLOR)
+                if ref_bgr is not None:
+                    ref_warped = warp_quad(ref_bgr, req.reference_corners, out_w, out_h)
+                    cv2.imwrite(
+                        str(self.board_ref_warped_path), ref_warped, [cv2.IMWRITE_JPEG_QUALITY, 90]
+                    )
+
+            wood_mask = build_wood_mask(
+                prog_warped, ref_warped, req.table_bg_samples, req.bg_delta_e, cell_px
+            )
+            cv2.imwrite(str(self.board_wood_mask_path), wood_mask)
+
+            cell_states = classify_grid_cells(
+                wood_mask,
+                req.grid_rows,
+                req.grid_cols,
+                cell_px,
+                prev_states=self.board_context.cell_states,
+                preserve_manual=req.preserve_manual_cells,
+            )
+
+            existing_manual = {
+                (fe.row, fe.col, fe.direction): fe
+                for fe in self.board_context.frontier_edges
+                if fe.manual_override
+            }
+            frontier_edges = extract_frontier_edges(
+                prog_warped, wood_mask, cell_states, cell_px, existing_manual=existing_manual
+            )
+            cell_priors = compute_reference_priors(
+                ref_warped,
+                prog_warped,
+                cell_states,
+                cell_px,
+                sorted(self.pieces.values(), key=lambda x: x.id),
+            )
+
+            overlay = render_board_mask_overlay(prog_warped, cell_states, frontier_edges, cell_px)
+            cv2.imwrite(str(self.board_prog_mask_path), overlay)
+
+            hole_count = sum(1 for row in cell_states for st in row if st == "hole")
+            occ_count = sum(1 for row in cell_states for st in row if st == "occupied")
+            ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+            self.board_context.grid_rows = req.grid_rows
+            self.board_context.grid_cols = req.grid_cols
+            self.board_context.reference_corners = req.reference_corners
+            self.board_context.progress_corners = req.progress_corners
+            self.board_context.outer_borders = req.outer_borders
+            self.board_context.table_bg_samples = req.table_bg_samples[:10]
+            self.board_context.bg_delta_e = req.bg_delta_e
+            self.board_context.progress_warped_url = f"/session_data/board/progress_warped.jpg?v={ts}"
+            self.board_context.progress_mask_url = f"/session_data/board/progress_mask.png?v={ts}"
+            self.board_context.cell_states = cell_states
+            self.board_context.frontier_edges = frontier_edges
+            self.board_context.cell_priors = cell_priors
+            self.board_context.hole_count = hole_count
+            self.board_context.occupied_count = occ_count
+            self._save_locked()
+            return self.board_context
+
+    def _recompute_board_derived_locked(self) -> None:
+        if not self.board_prog_warped_path.exists():
+            return
+        prog_warped = cv2.imread(str(self.board_prog_warped_path), cv2.IMREAD_COLOR)
+        if prog_warped is None:
+            return
+        wood_mask = (
+            cv2.imread(str(self.board_wood_mask_path), cv2.IMREAD_GRAYSCALE)
+            if self.board_wood_mask_path.exists()
+            else np.zeros(prog_warped.shape[:2], dtype=np.uint8)
+        )
+        ref_warped = (
+            cv2.imread(str(self.board_ref_warped_path), cv2.IMREAD_COLOR)
+            if self.board_ref_warped_path.exists()
+            else None
+        )
+        _, _, cell_px = compute_warped_size(
+            self.board_context.grid_rows, self.board_context.grid_cols
+        )
+        existing_manual = {
+            (fe.row, fe.col, fe.direction): fe
+            for fe in self.board_context.frontier_edges
+            if fe.manual_override
+        }
+        self.board_context.frontier_edges = extract_frontier_edges(
+            prog_warped,
+            wood_mask,
+            self.board_context.cell_states,
+            cell_px,
+            existing_manual=existing_manual,
+        )
+        self.board_context.cell_priors = compute_reference_priors(
+            ref_warped,
+            prog_warped,
+            self.board_context.cell_states,
+            cell_px,
+            sorted(self.pieces.values(), key=lambda x: x.id),
+        )
+        overlay = render_board_mask_overlay(
+            prog_warped,
+            self.board_context.cell_states,
+            self.board_context.frontier_edges,
+            cell_px,
+        )
+        cv2.imwrite(str(self.board_prog_mask_path), overlay)
+        ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+        self.board_context.progress_mask_url = f"/session_data/board/progress_mask.png?v={ts}"
+        self.board_context.hole_count = sum(
+            1 for row in self.board_context.cell_states for st in row if st == "hole"
+        )
+        self.board_context.occupied_count = sum(
+            1 for row in self.board_context.cell_states for st in row if st == "occupied"
+        )
+
+    def patch_board_cells(self, req: BoardCellsPatchRequest) -> BoardContextState:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            rows = self.board_context.grid_rows
+            cols = self.board_context.grid_cols
+            if len(self.board_context.cell_states) != rows:
+                self.board_context.cell_states = [
+                    ["occupied" for _ in range(cols)] for _ in range(rows)
+                ]
+            for upd in req.updates:
+                if 0 <= upd.row < rows and 0 <= upd.col < cols:
+                    self.board_context.cell_states[upd.row][upd.col] = upd.state
+            self._recompute_board_derived_locked()
+            self._save_locked()
+            return self.board_context
+
+    def patch_board_frontier(self, req: BoardFrontierPatchRequest) -> BoardContextState:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            found = False
+            for fe in self.board_context.frontier_edges:
+                if fe.row == req.row and fe.col == req.col and fe.direction == req.direction:
+                    fe.expected_piece_edge_type = req.expected_piece_edge_type
+                    fe.manual_override = True
+                    fe.confidence = 1.0
+                    found = True
+                    break
+            if not found:
+                raise KeyError(
+                    f"Không tìm thấy cạnh biên ({req.row}, {req.col}, dir={req.direction})"
+                )
+            if self.board_prog_warped_path.exists():
+                prog_warped = cv2.imread(str(self.board_prog_warped_path), cv2.IMREAD_COLOR)
+                if prog_warped is not None:
+                    _, _, cell_px = compute_warped_size(
+                        self.board_context.grid_rows, self.board_context.grid_cols
+                    )
+                    overlay = render_board_mask_overlay(
+                        prog_warped,
+                        self.board_context.cell_states,
+                        self.board_context.frontier_edges,
+                        cell_px,
+                    )
+                    cv2.imwrite(str(self.board_prog_mask_path), overlay)
+                    ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+                    self.board_context.progress_mask_url = (
+                        f"/session_data/board/progress_mask.png?v={ts}"
+                    )
+            self._save_locked()
+            return self.board_context
 
     def _extract_and_store_batch(
         self, batch_id: int, img_bgr: np.ndarray, segment_params: SegmentParams, save_orig: bool

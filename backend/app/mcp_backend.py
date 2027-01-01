@@ -10,6 +10,8 @@ import numpy as np
 
 from .models import (
     BatchRecord,
+    BoardContextState,
+    BoardFrontierPatchRequest,
     LockedCell,
     LockGridRequest,
     PieceRecord,
@@ -39,6 +41,9 @@ class SkySolverBackend(Protocol):
     def load_batch_bgr(self, batch: BatchRecord) -> np.ndarray | None: ...
     def set_reference_board_bytes(self, image_bytes: bytes) -> str: ...
     def load_reference_board_bgr(self) -> np.ndarray | None: ...
+    def load_progress_warped_bgr(self) -> np.ndarray | None: ...
+    def load_progress_mask_bgr(self) -> np.ndarray | None: ...
+    def patch_board_frontier(self, req: BoardFrontierPatchRequest) -> BoardContextState: ...
 
 
 class LocalDiskBackend:
@@ -73,6 +78,10 @@ class LocalDiskBackend:
             w_color=req.w_color,
             length_tol=req.length_tol,
             beam_width=req.beam_width,
+            board_context=state.board_context,
+            w_ref=req.w_ref,
+            w_frontier=req.w_frontier,
+            strict_frontier_types=req.strict_frontier_types,
         )
         self.store.save_solve(res)
         return res
@@ -114,6 +123,21 @@ class LocalDiskBackend:
         if not path.exists():
             return None
         return cv2.imread(str(path), cv2.IMREAD_COLOR)
+
+    def load_progress_warped_bgr(self) -> np.ndarray | None:
+        path = self.store.board_prog_warped_path
+        if not path.exists():
+            return None
+        return cv2.imread(str(path), cv2.IMREAD_COLOR)
+
+    def load_progress_mask_bgr(self) -> np.ndarray | None:
+        path = self.store.board_prog_mask_path
+        if not path.exists():
+            return None
+        return cv2.imread(str(path), cv2.IMREAD_COLOR)
+
+    def patch_board_frontier(self, req: BoardFrontierPatchRequest) -> BoardContextState:
+        return self.store.patch_board_frontier(req)
 
 
 class RemoteHttpBackend:
@@ -255,6 +279,31 @@ class RemoteHttpBackend:
             return None
         arr = np.frombuffer(raw, dtype=np.uint8)
         return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+    def load_progress_warped_bgr(self) -> np.ndarray | None:
+        state = self.get_state()
+        url = state.board_context.progress_warped_url
+        if not url:
+            return None
+        raw = self._fetch_bytes_cached(url)
+        if not raw:
+            return None
+        return cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+    def load_progress_mask_bgr(self) -> np.ndarray | None:
+        state = self.get_state()
+        url = state.board_context.progress_mask_url
+        if not url:
+            return None
+        raw = self._fetch_bytes_cached(url)
+        if not raw:
+            return None
+        return cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+    def patch_board_frontier(self, req: BoardFrontierPatchRequest) -> BoardContextState:
+        resp = self._request("PATCH", "/api/board/frontier", json=req.model_dump())
+        resp.raise_for_status()
+        return BoardContextState.model_validate(resp.json())
 
 
 def create_backend() -> SkySolverBackend:

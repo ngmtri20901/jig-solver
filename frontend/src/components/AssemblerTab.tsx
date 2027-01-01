@@ -11,12 +11,20 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { clearGridLocks, runSolve, setGridLock } from '../api'
-import type { GridCell, LockedCell, PieceRecord, SolveMode, SolveResponse } from '../types'
+import type {
+  BoardContextState,
+  GridCell,
+  LockedCell,
+  PieceRecord,
+  SolveMode,
+  SolveResponse,
+} from '../types'
 
 interface Props {
   pieces: PieceRecord[]
   lockedGrid: Record<string, LockedCell>
   solveResult: SolveResponse | null
+  boardContext: BoardContextState
   onStateChanged: () => Promise<void>
   onSolveUpdated: (res: SolveResponse) => void
   onLocatePiece: (piece: PieceRecord) => void
@@ -33,6 +41,7 @@ export function AssemblerTab({
   pieces,
   lockedGrid,
   solveResult,
+  boardContext,
   onStateChanged,
   onSolveUpdated,
   onLocatePiece,
@@ -266,18 +275,23 @@ export function AssemblerTab({
           </span>
           {solveResult && (
             <span className="text-slate-400 font-mono">
-              {solveResult.mode_used === 'border_only' ? '1D' : '2D'} · {solveResult.rows}×
-              {solveResult.cols} · {solveResult.elapsed_ms.toFixed(0)}ms
+              {solveResult.mode_used === 'border_only'
+                ? '1D'
+                : solveResult.mode_used === 'board_hole'
+                ? 'Lấp bàn'
+                : '2D'}{' '}
+              · {solveResult.rows}×{solveResult.cols} · {solveResult.elapsed_ms.toFixed(0)}ms
             </span>
           )}
         </div>
 
         {/* Mode selector + optional target cols */}
         <div className="flex items-center gap-1.5">
-          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800 flex-1">
+          <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800 flex-1">
             {(
               [
                 ['auto', 'Tự động'],
+                ['board_hole', 'Lấp bàn'],
                 ['border_only', 'Viền 1D'],
                 ['grid_2d', 'Lưới 2D'],
               ] as const
@@ -285,7 +299,7 @@ export function AssemblerTab({
               <button
                 key={m}
                 onClick={() => setSolveMode(m)}
-                className={`py-1 rounded-md text-[11px] font-semibold transition ${
+                className={`py-1 rounded-md text-[10px] font-semibold transition ${
                   solveMode === m
                     ? 'bg-sky-600 text-white'
                     : 'text-slate-400 active:bg-slate-800'
@@ -356,12 +370,43 @@ export function AssemblerTab({
             className="inline-block"
           >
             <div
-              className="grid gap-1.5 p-2"
+              className={`relative grid ${
+                solveResult.mode_used === 'board_hole' && boardContext.progress_warped_url
+                  ? 'gap-0 p-0'
+                  : 'gap-1.5 p-2'
+              }`}
               style={{
-                gridTemplateColumns: `repeat(${solveResult.cols}, 88px)`,
+                gridTemplateColumns: `repeat(${solveResult.cols}, ${
+                  solveResult.mode_used === 'board_hole' ? 68 : 88
+                }px)`,
               }}
             >
+              {solveResult.mode_used === 'board_hole' && boardContext.progress_warped_url && (
+                <img
+                  src={boardContext.progress_warped_url}
+                  alt="Nền bàn đang xếp"
+                  className="absolute inset-0 w-full h-full object-fill pointer-events-none opacity-95"
+                />
+              )}
               {solveResult.cells.map((cell) => {
+                const isBoardHole = solveResult.mode_used === 'board_hole'
+                const cellDim = isBoardHole ? 'w-[68px] h-[68px]' : 'w-[88px] h-[88px]'
+                if (cell.cell_status === 'occupied') {
+                  return (
+                    <div
+                      key={`${cell.row},${cell.col}`}
+                      className={`relative ${cellDim} border border-white/10 bg-transparent pointer-events-none`}
+                    />
+                  )
+                }
+                if (cell.cell_status === 'ignored') {
+                  return (
+                    <div
+                      key={`${cell.row},${cell.col}`}
+                      className={`relative ${cellDim} border border-slate-700/40 bg-slate-950/60 pointer-events-none`}
+                    />
+                  )
+                }
                 const piece = cell.piece_id != null ? pieceMap.get(cell.piece_id) : undefined
                 return (
                   <button
@@ -370,7 +415,11 @@ export function AssemblerTab({
                       if (gestureMovedRef.current) return
                       openCellSheet(cell)
                     }}
-                    className={`relative w-[88px] h-[88px] rounded-xl border-2 bg-slate-900 overflow-hidden flex items-center justify-center ${confidenceBorder(
+                    className={`relative ${cellDim} ${
+                      isBoardHole ? 'rounded-md border' : 'rounded-xl border-2'
+                    } ${
+                      piece ? 'bg-slate-900/90' : 'bg-cyan-950/35'
+                    } overflow-hidden flex items-center justify-center ${confidenceBorder(
                       cell.confidence,
                       cell.locked
                     )}`}
@@ -380,26 +429,28 @@ export function AssemblerTab({
                         <img
                           src={piece.crop_url}
                           alt={`#${piece.id}`}
-                          className="w-[74px] h-[74px] object-contain pointer-events-none"
+                          className={`${
+                            isBoardHole ? 'w-[58px] h-[58px]' : 'w-[74px] h-[74px]'
+                          } object-contain pointer-events-none`}
                           style={{ transform: `rotate(${cell.rotation_deg}deg)` }}
                         />
-                        <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-slate-950/90 text-[10px] font-bold text-amber-300 leading-none">
+                        <span className="absolute top-0.5 left-0.5 px-1 py-0.5 rounded bg-slate-950/90 text-[9px] font-bold text-amber-300 leading-none">
                           #{piece.id}
                         </span>
                         {piece.cluster_id != null && (
-                          <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-cyan-900/90 text-[9px] font-bold text-cyan-200 leading-none">
+                          <span className="absolute bottom-0.5 right-0.5 px-1 py-0.5 rounded bg-cyan-900/90 text-[8px] font-bold text-cyan-200 leading-none">
                             C{piece.cluster_id}
                           </span>
                         )}
                       </>
                     ) : (
-                      <span className="text-[10px] text-slate-600">
-                        ({cell.row},{cell.col})
+                      <span className="text-[9px] text-cyan-200/80">
+                        {cell.row},{cell.col}
                       </span>
                     )}
                     {cell.locked && (
-                      <span className="absolute top-1 right-1 p-0.5 rounded bg-emerald-600 text-white">
-                        <Lock className="w-3 h-3" />
+                      <span className="absolute top-0.5 right-0.5 p-0.5 rounded bg-emerald-600 text-white">
+                        <Lock className="w-2.5 h-2.5" />
                       </span>
                     )}
                   </button>

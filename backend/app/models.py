@@ -177,16 +177,97 @@ class GridCell(BaseModel):
     confidence: Literal["high", "medium", "low"] = "low"
     locked: bool = False
     score: float | None = None
+    cell_status: Literal["piece", "occupied", "ignored", "empty"] = "piece"
     candidates: list[CandidateItem] = Field(default_factory=list)
 
 
+class OuterBorders(BaseModel):
+    top: bool = True
+    right: bool = True
+    bottom: bool = True
+    left: bool = True
+
+
+class BoardFrontierEdge(BaseModel):
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    direction: int = Field(ge=0, le=3)  # 0:Top, 1:Right, 2:Bottom, 3:Left (from hole cell)
+    expected_piece_edge_type: int = Field(default=0, ge=-1, le=1)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    length: float = 200.0
+    curve: list[list[float]] = Field(default_factory=list)
+    colors: list[list[float]] = Field(default_factory=list)
+    manual_override: bool = False
+
+
+class BoardCellPrior(BaseModel):
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    ref_mean_lab: list[float] = Field(default_factory=list)
+    ref_edge_lab: list[list[float]] = Field(default_factory=list)  # 4x3 [Top, Right, Bottom, Left]
+
+
+def _default_quad_corners() -> list[list[float]]:
+    return [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+
+
+class BoardContextState(BaseModel):
+    reference_url: str | None = None
+    reference_corners: list[list[float]] = Field(default_factory=_default_quad_corners)
+    progress_url: str | None = None
+    progress_warped_url: str | None = None
+    progress_mask_url: str | None = None
+    progress_corners: list[list[float]] = Field(default_factory=_default_quad_corners)
+    grid_rows: int = Field(default=25, ge=1, le=100)
+    grid_cols: int = Field(default=40, ge=1, le=120)
+    outer_borders: OuterBorders = Field(default_factory=OuterBorders)
+    table_bg_samples: list[list[float]] = Field(default_factory=list)
+    bg_delta_e: float = Field(default=16.0, ge=4.0, le=60.0)
+    cell_states: list[list[str]] = Field(default_factory=list)
+    frontier_edges: list[BoardFrontierEdge] = Field(default_factory=list)
+    cell_priors: list[BoardCellPrior] = Field(default_factory=list)
+    hole_count: int = 0
+    occupied_count: int = 0
+
+
+class BoardAnalyzeRequest(BaseModel):
+    grid_rows: int = Field(default=25, ge=1, le=100)
+    grid_cols: int = Field(default=40, ge=1, le=120)
+    reference_corners: list[list[float]] = Field(default_factory=_default_quad_corners)
+    progress_corners: list[list[float]] = Field(default_factory=_default_quad_corners)
+    outer_borders: OuterBorders = Field(default_factory=OuterBorders)
+    table_bg_samples: list[list[float]] = Field(default_factory=list)
+    bg_delta_e: float = Field(default=16.0, ge=4.0, le=60.0)
+    preserve_manual_cells: bool = False
+
+
+class BoardCellUpdate(BaseModel):
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    state: Literal["occupied", "hole", "ignored"]
+
+
+class BoardCellsPatchRequest(BaseModel):
+    updates: list[BoardCellUpdate] = Field(default_factory=list)
+
+
+class BoardFrontierPatchRequest(BaseModel):
+    row: int = Field(ge=0)
+    col: int = Field(ge=0)
+    direction: int = Field(ge=0, le=3)
+    expected_piece_edge_type: int = Field(ge=-1, le=1)
+
+
 class SolveRequest(BaseModel):
-    mode: Literal["auto", "border_only", "grid_2d"] = "auto"
+    mode: Literal["auto", "border_only", "grid_2d", "board_hole"] = "auto"
     target_cols: int | None = Field(default=None, ge=1, le=200)
     w_shape: float = Field(default=0.7, ge=0.0, le=1.0)
     w_color: float = Field(default=0.3, ge=0.0, le=1.0)
     length_tol: float = Field(default=0.12, ge=0.02, le=0.5)
     beam_width: int = Field(default=10, ge=1, le=50)
+    w_ref: float = Field(default=0.35, ge=0.0, le=2.0)
+    w_frontier: float = Field(default=0.65, ge=0.0, le=2.0)
+    strict_frontier_types: bool = False
 
 
 class SolveResponse(BaseModel):
@@ -250,6 +331,7 @@ class StateResponse(BaseModel):
     last_solve: SolveResponse | None = None
     clusters: list[ClusterRecord] = Field(default_factory=list)
     reference_board_url: str | None = None
+    board_context: BoardContextState = Field(default_factory=BoardContextState)
 
 
 class BatchUploadResponse(BaseModel):

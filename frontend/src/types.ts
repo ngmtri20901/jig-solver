@@ -113,6 +113,8 @@ export interface CandidateItem {
 
 export type ConfidenceLevel = 'high' | 'medium' | 'low'
 
+export type GridCellStatus = 'piece' | 'occupied' | 'ignored' | 'empty'
+
 export interface GridCell {
   row: number
   col: number
@@ -121,14 +123,74 @@ export interface GridCell {
   confidence: ConfidenceLevel
   locked: boolean
   score: number | null
+  cell_status?: GridCellStatus
   candidates: CandidateItem[]
 }
 
-export type SolveMode = 'auto' | 'border_only' | 'grid_2d'
+export interface OuterBorders {
+  top: boolean
+  right: boolean
+  bottom: boolean
+  left: boolean
+}
+
+export interface BoardFrontierEdge {
+  row: number
+  col: number
+  direction: number
+  expected_piece_edge_type: number
+  confidence: number
+  length: number
+  curve: number[][]
+  colors: number[][]
+  manual_override: boolean
+}
+
+export interface BoardCellPrior {
+  row: number
+  col: number
+  ref_mean_lab: number[]
+  ref_edge_lab: number[][]
+}
+
+export interface BoardContextState {
+  reference_url: string | null
+  reference_corners: number[][]
+  progress_url: string | null
+  progress_warped_url: string | null
+  progress_mask_url: string | null
+  progress_corners: number[][]
+  grid_rows: number
+  grid_cols: number
+  outer_borders: OuterBorders
+  table_bg_samples: number[][]
+  bg_delta_e: number
+  cell_states: string[][]
+  frontier_edges: BoardFrontierEdge[]
+  cell_priors: BoardCellPrior[]
+  hole_count: number
+  occupied_count: number
+}
+
+export interface BoardAnalyzeRequest {
+  grid_rows: number
+  grid_cols: number
+  reference_corners: number[][]
+  progress_corners: number[][]
+  outer_borders: OuterBorders
+  table_bg_samples: number[][]
+  bg_delta_e: number
+  preserve_manual_cells?: boolean
+}
+
+export type SolveMode = 'auto' | 'border_only' | 'grid_2d' | 'board_hole'
 
 export interface SolveRequest {
   mode: SolveMode
   target_cols: number | null
+  w_ref?: number
+  w_frontier?: number
+  strict_frontier_types?: boolean
 }
 
 export interface SolveResponse {
@@ -156,6 +218,7 @@ export interface StateResponse {
   last_solve: SolveResponse | null
   clusters?: ClusterRecord[]
   reference_board_url?: string | null
+  board_context?: BoardContextState
 }
 
 export interface BatchUploadResponse {

@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP, Image
 
 from .mcp_backend import SkySolverBackend, create_backend
 from .models import (
+    BoardFrontierPatchRequest,
     LockGridRequest,
     PieceRecord,
     PromoteClusterRequest,
@@ -16,12 +17,14 @@ from .models import (
     SolveRequest,
 )
 from .visuals import (
+    encode_jpeg,
     render_board_view as _render_board_view_jpg,
     render_board_vs_reference as _render_board_vs_reference_jpg,
     render_candidate_previews_2x2 as _render_candidate_previews_jpg,
     render_contact_sheet as _render_contact_sheet_jpg,
     render_merged_blobs_grid as _render_merged_blobs_jpg,
     render_tray_locator as _render_tray_locator_jpg,
+    resize_max_dim,
 )
 
 mcp = FastMCP("SkySolver")
@@ -284,6 +287,7 @@ def render_candidate_previews(row: int, col: int) -> list:
     if target is None:
         raise ValueError(f"Cell ({row}, {col}) is outside grid {st.last_solve.rows}x{st.last_solve.cols}")
     pieces_by_id = {p.id: p for p in st.pieces}
+    prog_warped = backend.load_progress_warped_bgr()
     jpg = _render_candidate_previews_jpg(
         row=row,
         col=col,
@@ -291,6 +295,9 @@ def render_candidate_previews(row: int, col: int) -> list:
         grid_lookup=grid_lookup,
         pieces_by_id=pieces_by_id,
         load_rgba=backend.load_piece_rgba,
+        progress_warped_bgr=prog_warped,
+        grid_rows=st.last_solve.rows,
+        grid_cols=st.last_solve.cols,
     )
     meta = {
         "row": row,
@@ -317,6 +324,7 @@ def render_board_view(
     if st.last_solve is None:
         raise ValueError("No solve result yet. Call run_solver first.")
     pieces_by_id = {p.id: p for p in st.pieces}
+    prog_warped = backend.load_progress_warped_bgr()
     jpg = _render_board_view_jpg(
         st.last_solve,
         pieces_by_id=pieces_by_id,
@@ -325,6 +333,7 @@ def render_board_view(
         row_end=row_end,
         col_start=col_start,
         col_end=col_end,
+        progress_warped_bgr=prog_warped,
     )
     meta = {
         "rows": st.last_solve.rows,
@@ -343,14 +352,17 @@ def render_board_view(
 
 @mcp.tool()
 def run_solver(
-    mode: Literal["auto", "border_only", "grid_2d"] = "auto",
+    mode: Literal["auto", "border_only", "grid_2d", "board_hole"] = "auto",
     target_cols: int | None = None,
     w_shape: float = 0.7,
     w_color: float = 0.3,
     length_tol: float = 0.12,
     beam_width: int = 10,
+    w_ref: float = 0.35,
+    w_frontier: float = 0.65,
+    strict_frontier_types: bool = False,
 ) -> dict:
-    """Re-run the global SkySolver algorithm with tunable weights, tolerance, and beam width."""
+    """Re-run the global SkySolver algorithm (supports board_hole wavefront mode)."""
     req = SolveRequest(
         mode=mode,
         target_cols=target_cols,
@@ -358,6 +370,9 @@ def run_solver(
         w_color=w_color,
         length_tol=length_tol,
         beam_width=beam_width,
+        w_ref=w_ref,
+        w_frontier=w_frontier,
+        strict_frontier_types=strict_frontier_types,
     )
     res = get_backend().run_solver(req)
     conf_counts = {"high": 0, "medium": 0, "low": 0}
@@ -535,6 +550,73 @@ def get_reference_board(compare_with_board: bool = True) -> list:
             )
     jpg = _render_board_vs_reference_jpg(ref_bgr, board_jpg_bytes=board_jpg)
     return [Image(data=jpg, format="jpeg")]
+
+
+@mcp.tool()
+def get_board_context() -> list:
+    """
+    Get the analyzed board progress context (grid size, occupied/hole counts, outer borders,
+    frontier edges summary) and the progress_mask overlay JPEG if available.
+    """
+    backend = get_backend()
+    st = backend.get_state()
+    bc = st.board_context
+    meta = {
+        "has_reference": bool(bc.reference_url),
+        "has_progress": bool(bc.progress_url),
+        "has_warped": bool(bc.progress_warped_url),
+        "grid_rows": bc.grid_rows,
+        "grid_cols": bc.grid_cols,
+        "outer_borders": bc.outer_borders.model_dump(),
+        "occupied_count": bc.occupied_count,
+        "hole_count": bc.hole_count,
+        "frontier_count": len(bc.frontier_edges),
+        "prior_count": len(bc.cell_priors),
+        "frontier_sample": [
+            {
+                "row": fe.row,
+                "col": fe.col,
+                "direction": fe.direction,
+                "expected_piece_edge_type": fe.expected_piece_edge_type,
+                "confidence": fe.confidence,
+                "manual_override": fe.manual_override,
+            }
+            for fe in bc.frontier_edges[:40]
+        ],
+    }
+    outputs: list = []
+    mask_bgr = backend.load_progress_mask_bgr()
+    if mask_bgr is not None:
+        jpg = encode_jpeg(resize_max_dim(mask_bgr, 1400), quality=85)
+        outputs.append(Image(data=jpg, format="jpeg"))
+    outputs.append(json.dumps(meta, ensure_ascii=False))
+    return outputs
+
+
+@mcp.tool()
+def update_board_frontier_edge(
+    row: int, col: int, direction: int, expected_piece_edge_type: int
+) -> dict:
+    """
+    Manually override the expected loose-piece edge type (-1:Blank, 0:Unknown, 1:Tab)
+    for a frontier edge on hole cell (row, col) facing direction (0:Top, 1:Right, 2:Bottom, 3:Left).
+    """
+    bc = get_backend().patch_board_frontier(
+        BoardFrontierPatchRequest(
+            row=row,
+            col=col,
+            direction=direction,
+            expected_piece_edge_type=expected_piece_edge_type,
+        )
+    )
+    return {
+        "updated": True,
+        "row": row,
+        "col": col,
+        "direction": direction,
+        "expected_piece_edge_type": expected_piece_edge_type,
+        "frontier_count": len(bc.frontier_edges),
+    }
 
 
 # =====================================================================
