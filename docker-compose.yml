@@ -1,0 +1,16 @@
+services:
+  skysolver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${SKYSOLVER_BIND_IP:-100.102.167.107}:${SKYSOLVER_PORT:-8088}:8000"
+    environment:
+      - SKYSOLVER_DATA_DIR=/app/session_data
+      - SKYSOLVER_FRONTEND_DIR=/app/frontend_dist
+    volumes:
+      - skysolver_session_data:/app/session_data
+
+volumes:
+  skysolver_session_data:

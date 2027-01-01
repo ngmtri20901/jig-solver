@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .models import (
@@ -190,3 +193,35 @@ def clear_all_locks() -> dict[str, LockedCell]:
 def search_pieces(req: SearchRequest) -> list[SearchResultItem]:
     state = store.get_state()
     return search_pieces_manual(state.pieces, state.locked_grid, req)
+
+
+# Serve built frontend SPA (single-container deployment)
+FRONTEND_DIST_DIR = Path(
+    os.environ.get("SKYSOLVER_FRONTEND_DIR")
+    or (Path(__file__).resolve().parents[2] / "frontend" / "dist")
+).resolve()
+
+if FRONTEND_DIST_DIR.is_dir():
+    _assets_dir = FRONTEND_DIST_DIR / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str) -> FileResponse:
+        if (
+            full_path == "api"
+            or full_path.startswith("api/")
+            or full_path.startswith("session_data/")
+        ):
+            raise HTTPException(status_code=404, detail="Not found")
+        if full_path:
+            candidate = (FRONTEND_DIST_DIR / full_path).resolve()
+            if (
+                str(candidate).startswith(str(FRONTEND_DIST_DIR) + os.sep)
+                and candidate.is_file()
+            ):
+                return FileResponse(str(candidate))
+        index_file = FRONTEND_DIST_DIR / "index.html"
+        if index_file.is_file():
+            return FileResponse(str(index_file))
+        raise HTTPException(status_code=404, detail="Not found")

@@ -50,3 +50,15 @@ Mở **2 cửa sổ terminal** song song:
 ```powershell
 cd backend; .\.venv\Scripts\pytest tests/test_pipeline.py -v
 ```
+
+## Deploy trên VPS (Docker + Tailscale Private)
+
+Một container duy nhất build sẵn Frontend tĩnh (`frontend/dist`) và chạy qua FastAPI trên cổng nội bộ Tailscale:
+
+```bash
+docker compose up -d --build
+```
+
+Mặc định bind vào `100.102.167.107:8088` (có thể ghi đè qua `SKYSOLVER_BIND_IP` và `SKYSOLVER_PORT`). Dữ liệu phiên được giữ bền vững trong Docker volume `skysolver_session_data` (`/app/session_data`).
+
+Trên điện thoại Android: bật app **Tailscale** → mở Chrome truy cập `http://100.102.167.107:8088`.
