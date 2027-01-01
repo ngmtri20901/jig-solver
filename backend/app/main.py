@@ -4,10 +4,21 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .auth import (
+    SESSION_COOKIE_NAME,
+    create_session_token,
+    get_session_days,
+    is_auth_enabled,
+    is_https_request,
+    verify_credentials,
+    verify_session_token,
+)
 
 from .models import (
     BatchUploadResponse,
@@ -46,9 +57,73 @@ store.ensure_dirs()
 app.mount("/session_data", StaticFiles(directory=str(store.base_dir)), name="session_data")
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+_PUBLIC_API_PATHS = {"/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/logout"}
+
+
+@app.middleware("http")
+async def session_auth_middleware(request: Request, call_next):
+    if not is_auth_enabled():
+        return await call_next(request)
+    path = request.url.path
+    is_protected = (path == "/api" or path.startswith("/api/")) or (
+        path == "/session_data" or path.startswith("/session_data/")
+    )
+    if not is_protected or path in _PUBLIC_API_PATHS:
+        return await call_next(request)
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if verify_session_token(token) is None:
+        return JSONResponse(status_code=401, content={"detail": "Vui lòng đăng nhập"})
+    return await call_next(request)
+
+
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict[str, object]:
+    enabled = is_auth_enabled()
+    if not enabled:
+        return {"auth_enabled": False, "authenticated": True, "username": None}
+    username = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
+    return {
+        "auth_enabled": True,
+        "authenticated": username is not None,
+        "username": username,
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, object]:
+    if not verify_credentials(req.username, req.password):
+        raise HTTPException(status_code=401, detail="Sai tài khoản hoặc mật khẩu")
+    token, max_age = create_session_token(req.username)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=max_age,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+    )
+    return {
+        "authenticated": True,
+        "username": req.username,
+        "session_days": get_session_days(),
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response) -> dict[str, bool]:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"authenticated": False}
 
 
 @app.get("/api/state", response_model=StateResponse)

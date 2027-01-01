@@ -493,3 +493,40 @@ def test_real_photo_promote_cluster_to_30_border(tmp_path: Path, monkeypatch: py
     c0, c1 = pos_map[sub_ids[0]], pos_map[sub_ids[1]]
     assert c0[0] == 0 and c1[0] == 0
     assert abs(c0[1] - c1[1]) == 1, f"Promoted 1x2 cluster split apart: {c0} vs {c1}"
+
+
+def test_auth_session_7_days(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cookie session login protects /api/* and /session_data/* for 7 days."""
+    monkeypatch.setenv("SKYSOLVER_AUTH_USER", "admin")
+    monkeypatch.setenv("SKYSOLVER_AUTH_PASSWORD", "secret-sky-pass")
+    monkeypatch.setenv("SKYSOLVER_SESSION_DAYS", "7")
+
+    from fastapi.testclient import TestClient
+
+    import app.main as main_mod
+    from app.storage import SessionStore
+
+    main_mod.store = SessionStore(tmp_path / "session_data")
+    client = TestClient(main_mod.app)
+
+    assert client.get("/api/health").status_code == 200
+    me_anon = client.get("/api/auth/me").json()
+    assert me_anon["auth_enabled"] is True
+    assert me_anon["authenticated"] is False
+
+    assert client.get("/api/state").status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+
+    login_res = client.post(
+        "/api/auth/login",
+        json={"username": "admin", "password": "secret-sky-pass"},
+    )
+    assert login_res.status_code == 200
+    assert login_res.json()["session_days"] == 7
+    set_cookie = login_res.headers.get("set-cookie", "")
+    assert "skysolver_session=" in set_cookie
+    assert "max-age=604800" in set_cookie.lower()
+
+    assert client.get("/api/state").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/state").status_code == 401

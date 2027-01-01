@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Camera, Grid3X3, LayoutGrid, Search } from 'lucide-react'
-import { fetchState } from './api'
+import { Camera, Grid3X3, LayoutGrid, LogOut, Search } from 'lucide-react'
+import { fetchAuthMe, fetchState, logout } from './api'
 import { AssemblerTab } from './components/AssemblerTab'
 import { InspectorTab } from './components/InspectorTab'
+import { LoginScreen } from './components/LoginScreen'
 import { ScanTab } from './components/ScanTab'
 import { SearchTab } from './components/SearchTab'
 import { TrayLocatorModal } from './components/TrayLocatorModal'
 import type {
+  AuthStatus,
   BatchRecord,
   ClusterRecord,
   LockedCell,
@@ -17,6 +19,7 @@ import type {
 type TabId = 'scan' | 'inspector' | 'assembler' | 'search'
 
 export default function App() {
+  const [auth, setAuth] = useState<AuthStatus | null>(null)
   const [tab, setTab] = useState<TabId>('scan')
   const [batches, setBatches] = useState<BatchRecord[]>([])
   const [pieces, setPieces] = useState<PieceRecord[]>([])
@@ -41,8 +44,52 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    void refreshState()
+    let active = true
+    ;(async () => {
+      try {
+        const status = await fetchAuthMe()
+        if (!active) return
+        setAuth(status)
+        if (!status.auth_enabled || status.authenticated) {
+          await refreshState()
+        }
+      } catch (ex) {
+        if (!active) return
+        setAuth({ auth_enabled: false, authenticated: true, username: null })
+        setLoadErr(ex instanceof Error ? ex.message : 'Không kết nối được Backend')
+      }
+    })()
+    return () => {
+      active = false
+    }
   }, [refreshState])
+
+  async function handleLogout() {
+    try {
+      await logout()
+    } finally {
+      setAuth((prev) => (prev ? { ...prev, authenticated: false, username: null } : prev))
+    }
+  }
+
+  if (auth === null) {
+    return (
+      <div className="h-full w-full flex items-center justify-center bg-slate-950 text-slate-400 text-sm">
+        Đang tải SkySolver...
+      </div>
+    )
+  }
+
+  if (auth.auth_enabled && !auth.authenticated) {
+    return (
+      <LoginScreen
+        onSuccess={(username) => {
+          setAuth({ auth_enabled: true, authenticated: true, username })
+          void refreshState()
+        }}
+      />
+    )
+  }
 
   const locateBatch = locatePiece
     ? batches.find((b) => b.id === locatePiece.batch_id) ?? null
@@ -56,8 +103,20 @@ export default function App() {
           <img src="/icon.svg" alt="SkySolver" className="w-6 h-6 rounded" />
           <h1 className="text-base font-bold tracking-tight text-white">SkySolver</h1>
         </div>
-        <div className="text-xs text-slate-400 font-mono">
-          {batches.length} đợt · {pieces.length} mảnh
+        <div className="flex items-center gap-2.5">
+          <div className="text-xs text-slate-400 font-mono">
+            {batches.length} đợt · {pieces.length} mảnh
+          </div>
+          {auth.auth_enabled && (
+            <button
+              onClick={handleLogout}
+              className="p-1.5 rounded-lg bg-slate-800 text-slate-300 active:bg-slate-700"
+              aria-label="Đăng xuất"
+              title="Đăng xuất"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </header>
 

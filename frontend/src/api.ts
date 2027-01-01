@@ -1,4 +1,5 @@
 import type {
+  AuthStatus,
   BatchUploadResponse,
   ClusterMember,
   ClusterRecord,
@@ -25,6 +26,30 @@ async function handleJson<T>(res: Response): Promise<T> {
     throw new Error(msg)
   }
   return (await res.json()) as T
+}
+
+export async function fetchAuthMe(): Promise<AuthStatus> {
+  return handleJson<AuthStatus>(await fetch('/api/auth/me', { credentials: 'same-origin' }))
+}
+
+export async function login(
+  username: string,
+  password: string
+): Promise<{ authenticated: boolean; username: string; session_days: number }> {
+  return handleJson(
+    await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ username, password }),
+    })
+  )
+}
+
+export async function logout(): Promise<{ authenticated: boolean }> {
+  return handleJson(
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
+  )
 }
 
 export async function fetchState(): Promise<StateResponse> {

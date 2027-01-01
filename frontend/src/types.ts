@@ -143,6 +143,12 @@ export interface SolveResponse {
   mode_used?: string
 }
 
+export interface AuthStatus {
+  auth_enabled: boolean
+  authenticated: boolean
+  username: string | null
+}
+
 export interface StateResponse {
   batches: BatchRecord[]
   pieces: PieceRecord[]
