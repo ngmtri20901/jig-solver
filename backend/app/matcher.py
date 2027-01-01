@@ -17,7 +17,7 @@ def build_cost_matrix(
     - Best Buddies (mutual argmin) get 0.75x reward multiplier.
     """
     edge_to_idx: dict[tuple[int, int], int] = {}
-    edge_records: list[tuple[int, int, float, np.ndarray, np.ndarray]] = []
+    edge_records: list[tuple[int, int, float, np.ndarray, np.ndarray, bool]] = []
 
     for piece in pieces:
         for edge in sorted(piece.edges, key=lambda e: e.edge_index):
@@ -30,6 +30,7 @@ def build_cost_matrix(
                     float(edge.length),
                     np.asarray(edge.curve, dtype=np.float64),
                     np.asarray(edge.colors, dtype=np.float64),
+                    bool(edge.is_internal),
                 )
             )
 
@@ -43,17 +44,17 @@ def build_cost_matrix(
         return cost_matrix, best_buddies, edge_to_idx
 
     for i in range(n_edges):
-        pid_a, type_a, len_a, curve_a, colors_a = edge_records[i]
-        if type_a == 0:
+        pid_a, type_a, len_a, curve_a, colors_a, internal_a = edge_records[i]
+        if internal_a or type_a == 0:
             continue
         for j in range(i + 1, n_edges):
-            pid_b, type_b, len_b, curve_b, colors_b = edge_records[j]
-            if pid_a == pid_b:
+            pid_b, type_b, len_b, curve_b, colors_b, internal_b = edge_records[j]
+            if internal_b or pid_a == pid_b:
                 continue
             if type_a + type_b != 0:
                 continue
             max_len = max(len_a, len_b, 1e-6)
-            if abs(len_a - len_b) / max_len > 0.10:
+            if abs(len_a - len_b) / max_len > 0.12:
                 continue
 
             # Reverse eB and rotate 180 deg: (x', y') = (L_B - x, -y)

@@ -4,14 +4,14 @@ import {
   Lock,
   Maximize2,
   Play,
-  RefreshCw,
+  RotateCw,
   Unlock,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { runSolve, setGridLock } from '../api'
-import type { GridCell, LockedCell, PieceRecord, SolveResponse } from '../types'
+import { clearGridLocks, runSolve, setGridLock } from '../api'
+import type { GridCell, LockedCell, PieceRecord, SolveMode, SolveResponse } from '../types'
 
 interface Props {
   pieces: PieceRecord[]
@@ -40,15 +40,35 @@ export function AssemblerTab({
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [solveMode, setSolveMode] = useState<SolveMode>('auto')
+  const [targetColsInput, setTargetColsInput] = useState('')
 
-  // Pan & Zoom state
+  // Manual assignment state inside Bottom Sheet
+  const [manualPieceId, setManualPieceId] = useState<number | null>(null)
+  const [manualRot, setManualRot] = useState<number>(0)
+
+  // Pan & 2-Finger Pinch-to-Zoom state
   const [scale, setScale] = useState(1)
   const [pan, setPan] = useState({ x: 16, y: 16 })
-  const dragRef = useRef<{ startX: number; startY: number; ox: number; oy: number; moved: boolean } | null>(
-    null
-  )
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const dragRef = useRef<{
+    startX: number
+    startY: number
+    ox: number
+    oy: number
+    moved: boolean
+  } | null>(null)
+  const pinchRef = useRef<{
+    startDist: number
+    startScale: number
+    contentMidX: number
+    contentMidY: number
+  } | null>(null)
+  const gestureMovedRef = useRef(false)
 
   const pieceMap = new Map(pieces.map((p) => [p.id, p]))
+  const lockedPieceIds = new Set(Object.values(lockedGrid).map((l) => l.piece_id))
   const lockedCount = Object.keys(lockedGrid).length
 
   const cellMap = new Map<string, GridCell>()
@@ -60,20 +80,52 @@ export function AssemblerTab({
   const selectedCell = selectedKey ? cellMap.get(selectedKey) ?? null : null
   const selectedPiece =
     selectedCell?.piece_id != null ? pieceMap.get(selectedCell.piece_id) ?? null : null
+  const manualPiece = manualPieceId != null ? pieceMap.get(manualPieceId) ?? null : null
+
+  function openCellSheet(cell: GridCell) {
+    setSelectedKey(`${cell.row},${cell.col}`)
+    if (cell.piece_id != null) {
+      setManualPieceId(cell.piece_id)
+      setManualRot(cell.rotation_deg)
+    } else {
+      const firstUnlocked = pieces.find((p) => !lockedPieceIds.has(p.id)) ?? pieces[0]
+      setManualPieceId(firstUnlocked ? firstUnlocked.id : null)
+      setManualRot(0)
+    }
+  }
 
   async function handleRunSolve() {
     if (pieces.length === 0) {
       setErr('Chưa có mảnh nào để chạy Solver.')
       return
     }
+    const parsedCols = targetColsInput.trim() ? Number(targetColsInput.trim()) : null
+    const targetCols =
+      parsedCols !== null && Number.isInteger(parsedCols) && parsedCols > 0 ? parsedCols : null
+
     setBusy(true)
     setErr(null)
     try {
-      const res = await runSolve()
+      const res = await runSolve({ mode: solveMode, target_cols: targetCols })
       onSolveUpdated(res)
       await onStateChanged()
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : 'Lỗi chạy Solver')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleClearAllLocks() {
+    if (lockedCount === 0) return
+    if (!confirm(`Bỏ chốt toàn bộ ${lockedCount} ô đang khóa?`)) return
+    setBusy(true)
+    setErr(null)
+    try {
+      await clearGridLocks()
+      await onStateChanged()
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Lỗi bỏ chốt')
     } finally {
       setBusy(false)
     }
@@ -120,27 +172,87 @@ export function AssemblerTab({
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    dragRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
-      ox: pan.x,
-      oy: pan.y,
-      moved: false,
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (pointersRef.current.size === 1) {
+      gestureMovedRef.current = false
+      dragRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        ox: pan.x,
+        oy: pan.y,
+        moved: false,
+      }
+      pinchRef.current = null
+    } else if (pointersRef.current.size === 2) {
+      const pts = Array.from(pointersRef.current.values())
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+      const rect = viewportRef.current?.getBoundingClientRect()
+      const midX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0)
+      const midY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0)
+      pinchRef.current = {
+        startDist: Math.max(dist, 1),
+        startScale: scale,
+        contentMidX: (midX - pan.x) / scale,
+        contentMidY: (midY - pan.y) / scale,
+      }
+      dragRef.current = null
+      gestureMovedRef.current = true
     }
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
-    if (!dragRef.current) return
-    const dx = e.clientX - dragRef.current.startX
-    const dy = e.clientY - dragRef.current.startY
-    if (Math.hypot(dx, dy) > 6) dragRef.current.moved = true
-    if (dragRef.current.moved) {
-      setPan({ x: dragRef.current.ox + dx, y: dragRef.current.oy + dy })
+    if (!pointersRef.current.has(e.pointerId)) return
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+
+    if (pointersRef.current.size === 2 && pinchRef.current) {
+      const pts = Array.from(pointersRef.current.values())
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
+      const nextScale = Math.max(
+        0.35,
+        Math.min(3.0, Number((pinchRef.current.startScale * (dist / pinchRef.current.startDist)).toFixed(3)))
+      )
+      const rect = viewportRef.current?.getBoundingClientRect()
+      const midX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0)
+      const midY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0)
+      setScale(nextScale)
+      setPan({
+        x: midX - pinchRef.current.contentMidX * nextScale,
+        y: midY - pinchRef.current.contentMidY * nextScale,
+      })
+      gestureMovedRef.current = true
+      return
+    }
+
+    if (pointersRef.current.size === 1 && dragRef.current) {
+      const dx = e.clientX - dragRef.current.startX
+      const dy = e.clientY - dragRef.current.startY
+      if (Math.hypot(dx, dy) > 6) {
+        dragRef.current.moved = true
+        gestureMovedRef.current = true
+      }
+      if (dragRef.current.moved) {
+        setPan({ x: dragRef.current.ox + dx, y: dragRef.current.oy + dy })
+      }
     }
   }
 
-  function handlePointerUp() {
-    dragRef.current = null
+  function handlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    pointersRef.current.delete(e.pointerId)
+    if (pointersRef.current.size < 2) {
+      pinchRef.current = null
+    }
+    if (pointersRef.current.size === 0) {
+      dragRef.current = null
+    } else if (pointersRef.current.size === 1) {
+      const [remaining] = Array.from(pointersRef.current.values())
+      dragRef.current = {
+        startX: remaining.x,
+        startY: remaining.y,
+        ox: pan.x,
+        oy: pan.y,
+        moved: true,
+      }
+    }
   }
 
   return (
@@ -154,10 +266,46 @@ export function AssemblerTab({
           </span>
           {solveResult && (
             <span className="text-slate-400 font-mono">
-              {solveResult.rows}×{solveResult.cols} · {solveResult.elapsed_ms.toFixed(0)}ms
+              {solveResult.mode_used === 'border_only' ? '1D' : '2D'} · {solveResult.rows}×
+              {solveResult.cols} · {solveResult.elapsed_ms.toFixed(0)}ms
             </span>
           )}
         </div>
+
+        {/* Mode selector + optional target cols */}
+        <div className="flex items-center gap-1.5">
+          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800 flex-1">
+            {(
+              [
+                ['auto', 'Tự động'],
+                ['border_only', 'Viền 1D'],
+                ['grid_2d', 'Lưới 2D'],
+              ] as const
+            ).map(([m, label]) => (
+              <button
+                key={m}
+                onClick={() => setSolveMode(m)}
+                className={`py-1 rounded-md text-[11px] font-semibold transition ${
+                  solveMode === m
+                    ? 'bg-sky-600 text-white'
+                    : 'text-slate-400 active:bg-slate-800'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="number"
+            min={1}
+            max={200}
+            value={targetColsInput}
+            onChange={(e) => setTargetColsInput(e.target.value)}
+            placeholder="Số cột"
+            className="w-20 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[11px] text-white placeholder:text-slate-500 text-center"
+          />
+        </div>
+
         <div className="grid grid-cols-2 gap-2">
           <button
             onClick={handleRunSolve}
@@ -168,12 +316,12 @@ export function AssemblerTab({
             {busy ? 'Đang tính...' : 'Chạy Solver'}
           </button>
           <button
-            onClick={handleRunSolve}
-            disabled={busy}
-            className="py-2.5 px-2 rounded-xl bg-emerald-600 active:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs flex items-center justify-center gap-1.5"
+            onClick={handleClearAllLocks}
+            disabled={busy || lockedCount === 0}
+            className="py-2.5 px-2 rounded-xl bg-slate-800 border border-slate-600 active:bg-slate-700 disabled:opacity-40 text-slate-200 font-bold text-xs flex items-center justify-center gap-1.5"
           >
-            <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} />
-            Chạy lại từ ô chốt
+            <Unlock className="w-4 h-4" />
+            Bỏ chốt tất cả
           </button>
         </div>
         {err && (
@@ -183,8 +331,9 @@ export function AssemblerTab({
         )}
       </div>
 
-      {/* Pan & Zoom Grid Viewport */}
+      {/* Pan & 2-Finger Pinch-to-Zoom Grid Viewport */}
       <div
+        ref={viewportRef}
         className="relative flex-1 overflow-hidden bg-slate-950 touch-none pb-20"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -218,8 +367,8 @@ export function AssemblerTab({
                   <button
                     key={`${cell.row},${cell.col}`}
                     onClick={() => {
-                      if (dragRef.current?.moved) return
-                      setSelectedKey(`${cell.row},${cell.col}`)
+                      if (gestureMovedRef.current) return
+                      openCellSheet(cell)
                     }}
                     className={`relative w-[88px] h-[88px] rounded-xl border-2 bg-slate-900 overflow-hidden flex items-center justify-center ${confidenceBorder(
                       cell.confidence,
@@ -237,6 +386,11 @@ export function AssemblerTab({
                         <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-slate-950/90 text-[10px] font-bold text-amber-300 leading-none">
                           #{piece.id}
                         </span>
+                        {piece.cluster_id != null && (
+                          <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-cyan-900/90 text-[9px] font-bold text-cyan-200 leading-none">
+                            C{piece.cluster_id}
+                          </span>
+                        )}
                       </>
                     ) : (
                       <span className="text-[10px] text-slate-600">
@@ -258,14 +412,14 @@ export function AssemblerTab({
         {/* Floating Zoom Controls (1-hand thumb access) */}
         <div className="fixed right-3 bottom-24 z-20 flex flex-col gap-2">
           <button
-            onClick={() => setScale((s) => Math.min(2.5, Number((s + 0.25).toFixed(2))))}
+            onClick={() => setScale((s) => Math.min(3.0, Number((s + 0.25).toFixed(2))))}
             className="w-10 h-10 rounded-full bg-slate-800/95 border border-slate-600 text-white flex items-center justify-center shadow-lg active:bg-slate-700"
             aria-label="Phóng to"
           >
             <ZoomIn className="w-4 h-4" />
           </button>
           <button
-            onClick={() => setScale((s) => Math.max(0.4, Number((s - 0.25).toFixed(2))))}
+            onClick={() => setScale((s) => Math.max(0.35, Number((s - 0.25).toFixed(2))))}
             className="w-10 h-10 rounded-full bg-slate-800/95 border border-slate-600 text-white flex items-center justify-center shadow-lg active:bg-slate-700"
             aria-label="Thu nhỏ"
           >
@@ -291,7 +445,7 @@ export function AssemblerTab({
           onClick={() => setSelectedKey(null)}
         >
           <div
-            className="w-full max-w-lg mx-auto bg-slate-900 border-t border-slate-700 rounded-t-3xl p-4 pb-6 space-y-3 max-h-[82vh] overflow-y-auto"
+            className="w-full max-w-lg mx-auto bg-slate-900 border-t border-slate-700 rounded-t-3xl p-4 pb-6 space-y-3 max-h-[85vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
@@ -412,6 +566,54 @@ export function AssemblerTab({
                   })}
                 </div>
               )}
+            </div>
+
+            {/* Manual Piece Assignment */}
+            <div className="pt-2.5 border-t border-slate-800 space-y-2">
+              <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                Gán thủ công mảnh #ID
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="w-12 h-12 rounded-lg bg-slate-950 border border-slate-700 flex items-center justify-center p-1 shrink-0">
+                  {manualPiece && (
+                    <img
+                      src={manualPiece.crop_url}
+                      alt={`#${manualPiece.id}`}
+                      className="max-w-full max-h-full object-contain"
+                      style={{ transform: `rotate(${manualRot}deg)` }}
+                    />
+                  )}
+                </div>
+                <select
+                  value={manualPieceId ?? ''}
+                  onChange={(e) => setManualPieceId(Number(e.target.value))}
+                  className="flex-1 px-2.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+                >
+                  {pieces.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      #{p.id} {lockedPieceIds.has(p.id) ? '(Đã chốt)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={() => setManualRot((r) => (r + 90) % 360)}
+                  className="px-2.5 py-2.5 rounded-xl bg-slate-800 border border-slate-600 text-slate-200 text-xs font-semibold flex items-center gap-1 active:bg-slate-700"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  {manualRot}°
+                </button>
+              </div>
+              <button
+                onClick={() => {
+                  if (manualPieceId != null) {
+                    void handleSwapCandidate(selectedCell, manualPieceId, manualRot)
+                  }
+                }}
+                disabled={busy || manualPieceId == null}
+                className="w-full py-2.5 rounded-xl bg-amber-500 active:bg-amber-600 disabled:opacity-50 text-slate-950 font-bold text-xs"
+              >
+                Gán &amp; Chốt mảnh #{manualPieceId ?? '?'} (xoay {manualRot}°)
+              </button>
             </div>
           </div>
         </div>

@@ -143,12 +143,12 @@ def test_full_pipeline_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert r.status_code == 200
     assert r.json() == {"status": "ok"}
 
-    # Upload synthetic 2x3 sky puzzle
+    # Upload synthetic 2x3 sky puzzle (default auto_lab mode)
     img_bytes = _make_synthetic_tray_image(side=120)
     res = client.post(
         "/api/batches",
         files={"file": ("tray1.png", img_bytes, "image/png")},
-        data={"h_min": "85", "h_max": "140", "s_min": "60", "v_min": "20"},
+        data={"mode": "auto_lab", "delta_e": "15", "shadow_suppress": "true"},
     )
     assert res.status_code == 200, res.text
     data = res.json()
@@ -156,6 +156,10 @@ def test_full_pipeline_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     new_pieces = data["new_pieces"]
     assert len(new_pieces) == 6
     assert batch["scale_factor"] > 1.0
+    assert batch["mask_url"] is not None
+    assert batch["debug_stats"] is not None
+    assert batch["debug_stats"]["kept"] == 6
+    assert batch["debug_stats"]["raw_contours"] >= 6
 
     # Verify edge extraction: 4 corners (2 flat edges) and 2 edge-middle pieces (1 flat edge)
     flat_counts = sorted(
@@ -182,12 +186,14 @@ def test_full_pipeline_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert cost_mat.shape == (24, 24)
     assert int(np.sum(best_buddies)) >= 2
 
-    # Run solver
-    solve_res = client.post("/api/solve")
+    # Run solver with explicit grid_2d and target_cols
+    solve_res = client.post("/api/solve", json={"mode": "grid_2d", "target_cols": 3})
     assert solve_res.status_code == 200, solve_res.text
     solved = solve_res.json()
     assert solved["placed_count"] == 6
     assert solved["total_pieces"] == 6
+    assert solved["cols"] == 3
+    assert solved["mode_used"] == "grid_2d"
     assert solved["rows"] * solved["cols"] >= 6
     assert solved["elapsed_ms"] < 2000.0
     assert any(len(c["candidates"]) >= 1 for c in solved["cells"] if c["piece_id"] is not None)
@@ -207,9 +213,15 @@ def test_full_pipeline_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert lock_res.status_code == 200
     assert f"{first_cell['row']},{first_cell['col']}" in lock_res.json()
 
-    solve2 = client.post("/api/solve")
+    solve2 = client.post("/api/solve", json={"mode": "grid_2d", "target_cols": 3})
     assert solve2.status_code == 200
     assert solve2.json()["locked_count"] == 1
+
+    # Clear all locks via DELETE /api/grid/locks
+    clr_res = client.delete("/api/grid/locks")
+    assert clr_res.status_code == 200
+    assert clr_res.json() == {}
+    assert client.get("/api/state").json()["locked_grid"] == {}
 
     # Manual search for a corner piece (2 flat edges: top=0, left=0)
     search_res = client.post(
@@ -228,17 +240,256 @@ def test_full_pipeline_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert patch_res.status_code == 200
     assert [e["edge_type"] for e in patch_res.json()["edges"]] == patched_types
 
-    # Resegment batch
+    # Resegment batch using sample_lab mode
     reseg_res = client.post(
         f"/api/batches/{batch['id']}/resegment",
-        json={"h_min": 85, "h_max": 140, "s_min": 60, "v_min": 20},
+        json={
+            "mode": "sample_lab",
+            "delta_e": 15.0,
+            "shadow_suppress": True,
+            "bg_samples": [[0.03, 0.03], [0.97, 0.97]],
+        },
     )
     assert reseg_res.status_code == 200
     assert len(reseg_res.json()["new_pieces"]) == 6
+    assert reseg_res.json()["batch"]["debug_stats"]["mode"] == "sample_lab"
+
+    # Resegment batch using legacy hsv payload compatibility
+    reseg_hsv = client.post(
+        f"/api/batches/{batch['id']}/resegment",
+        json={"h_min": 85, "h_max": 140, "s_min": 60, "v_min": 20},
+    )
+    assert reseg_hsv.status_code == 200
+    assert len(reseg_hsv.json()["new_pieces"]) == 6
+    assert reseg_hsv.json()["batch"]["debug_stats"]["mode"] == "hsv"
 
     # Delete a piece
-    del_pid = reseg_res.json()["new_pieces"][0]["id"]
+    del_pid = reseg_hsv.json()["new_pieces"][0]["id"]
     del_res = client.delete(f"/api/pieces/{del_pid}")
     assert del_res.status_code == 200
     st_after = client.get("/api/state").json()
     assert len(st_after["pieces"]) == 5
+
+
+def test_real_photo_auto_lab_regression() -> None:
+    real_img_path = BACKEND_ROOT / "session_data" / "batches" / "batch_3_orig.jpg"
+    if not real_img_path.exists():
+        pytest.skip("Real sample photo batch_3_orig.jpg not present")
+
+    from app.features import extract_piece_features, measure_core_side
+    from app.models import EdgeData, PieceRecord, SegmentParams
+    from app.segmentation import segment_batch
+    from app.solver import solve_puzzle
+
+    img_bgr = cv2.imread(str(real_img_path), cv2.IMREAD_COLOR)
+    assert img_bgr is not None
+
+    res = segment_batch(
+        img_bgr,
+        SegmentParams(mode="auto_lab", delta_e=15.0, shadow_suppress=True),
+    )
+    assert res.debug_stats.kept >= 27, f"Unexpected stats: {res.debug_stats}"
+    assert res.debug_stats.elapsed_ms < 1000.0
+    assert res.fg_mask.shape == img_bgr.shape[:2]
+    assert len(res.rejected_merged_contours) >= 1, "Expected touching pair flagged red as Dinh?"
+
+    # Compute tab-free core scale factor
+    core_sides = [measure_core_side(it["contour"]) for it in res.pieces_meta]
+    sf = 200.0 / max(float(np.median(core_sides)), 1.0)
+
+    # Verify Tangent-Mod-90 orientation, 2-pass core box, and clean shadow-free LAB colors
+    flat_pieces = 0
+    corner_pieces = 0
+    all_edge_L: list[float] = []
+    pieces: list[PieceRecord] = []
+    for idx, item in enumerate(res.pieces_meta, 1):
+        _, edges, mean_lab, mean_hex = extract_piece_features(img_bgr, item["contour"], sf)
+        assert len(edges) == 4
+        lens = [e["length"] for e in edges]
+        types = [e["edge_type"] for e in edges]
+        assert min(lens) >= 120.0, f"Piece #{idx} has short edge (bad corner): lens={lens}"
+        assert (max(lens) / min(lens)) <= 1.65, f"Piece #{idx} unbalanced edges: lens={lens}"
+        flat_count = sum(1 for t in types if t == 0)
+        if flat_count >= 1:
+            flat_pieces += 1
+        if flat_count >= 2:
+            corner_pieces += 1
+        for e in edges:
+            for lab in e["colors"]:
+                all_edge_L.append(float(lab[0]))
+        pieces.append(
+            PieceRecord(
+                id=idx,
+                batch_id=3,
+                crop_url="",
+                center_x=item["center_x"],
+                center_y=item["center_y"],
+                center_x_ratio=item["center_x_ratio"],
+                center_y_ratio=item["center_y_ratio"],
+                bbox=item["bbox"],
+                area=item["area"],
+                edges=[EdgeData.model_validate(e) for e in edges],
+                mean_lab=mean_lab,
+                mean_hex=mean_hex,
+            )
+        )
+
+    assert flat_pieces == len(res.pieces_meta), (
+        f"Expected all {len(res.pieces_meta)} pieces to have >=1 flat edge, got {flat_pieces}"
+    )
+    assert corner_pieces >= 1, "Expected at least 1 corner piece in batch_3_orig.jpg"
+
+    p5_L = float(np.percentile(np.array(all_edge_L, dtype=np.float64), 5))
+    assert p5_L >= 42.0, f"Edge color samples still shadow-contaminated: p5(L)={p5_L:.2f}"
+
+    # Verify border_only mode assembles all 28 border pieces in a single 1 x N row
+    sol = solve_puzzle(pieces, {}, mode="border_only")
+    assert sol.mode_used == "border_only"
+    assert sol.rows == 1
+    assert sol.cols == len(pieces)
+    assert sol.placed_count == len(pieces)
+
+
+def test_core_side_consistent_border_vs_interior() -> None:
+    """Core body side length stays consistent regardless of 2-tab corner vs 4-tab interior."""
+    from app.features import measure_core_side
+
+    side = 120.0
+    half = side / 2.0
+    tl = np.array([200 - half, 200 - half])
+    tr = np.array([200 + half, 200 - half])
+    br = np.array([200 + half, 200 + half])
+    bl = np.array([200 - half, 200 + half])
+
+    corner_poly = np.vstack(
+        [
+            _edge_poly(tl, tr, 0),
+            _edge_poly(tr, br, 1),
+            _edge_poly(br, bl, 1),
+            _edge_poly(bl, tl, 0),
+        ]
+    )
+    interior_poly = np.vstack(
+        [
+            _edge_poly(tl, tr, 1),
+            _edge_poly(tr, br, 1),
+            _edge_poly(br, bl, 1),
+            _edge_poly(bl, tl, 1),
+        ]
+    )
+    c_side = measure_core_side(np.round(corner_poly).astype(np.int32))
+    i_side = measure_core_side(np.round(interior_poly).astype(np.int32))
+    sf_c = 200.0 / c_side
+    sf_i = 200.0 / i_side
+    assert abs(sf_c - sf_i) / max(sf_c, sf_i) < 0.08, (
+        f"Core scale mismatch: border={sf_c:.4f} (core={c_side:.1f}) vs interior={sf_i:.4f} (core={i_side:.1f})"
+    )
+
+
+def test_manual_l_shape_cluster_solver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Manual 3-piece rigid L-shape cluster stays intact and dissolves cleanly on delete."""
+    monkeypatch.setenv("SKYSOLVER_DATA_DIR", str(tmp_path / "session_data"))
+    from fastapi.testclient import TestClient
+
+    import app.main as main_mod
+    from app.storage import SessionStore
+
+    main_mod.store = SessionStore(tmp_path / "session_data")
+    client = TestClient(main_mod.app)
+
+    img_bytes = _make_synthetic_tray_image(side=120)
+    res = client.post(
+        "/api/batches",
+        files={"file": ("tray1.png", img_bytes, "image/png")},
+        data={"mode": "auto_lab", "delta_e": "15", "shadow_suppress": "true"},
+    )
+    assert res.status_code == 200
+    pieces = res.json()["new_pieces"]
+    assert len(pieces) == 6
+    # Pieces sorted in reading order: 1=(0,0), 2=(0,1), 3=(0,2), 4=(1,0), 5=(1,1), 6=(1,2)
+    p1, p2, p4 = pieces[0]["id"], pieces[1]["id"], pieces[3]["id"]
+
+    # Create rigid L-shape cluster: (0,0)=p1, (0,1)=p2, (1,0)=p4
+    cl_res = client.post(
+        "/api/clusters",
+        json={
+            "name": "L-Shape",
+            "members": [
+                {"dr": 0, "dc": 0, "piece_id": p1, "rotation_deg": 0},
+                {"dr": 0, "dc": 1, "piece_id": p2, "rotation_deg": 0},
+                {"dr": 1, "dc": 0, "piece_id": p4, "rotation_deg": 0},
+            ],
+        },
+    )
+    assert cl_res.status_code == 200, cl_res.text
+    cl_id = cl_res.json()["id"]
+
+    solve_res = client.post("/api/solve", json={"mode": "grid_2d", "target_cols": 3})
+    assert solve_res.status_code == 200, solve_res.text
+    solved = solve_res.json()
+    assert solved["placed_count"] == 6
+    pos_map = {c["piece_id"]: (c["row"], c["col"]) for c in solved["cells"] if c["piece_id"] is not None}
+    assert pos_map[p1] in pos_map.values()
+    # Check rigid Manhattan distance 1 from p1 to both p2 and p4
+    d12 = abs(pos_map[p1][0] - pos_map[p2][0]) + abs(pos_map[p1][1] - pos_map[p2][1])
+    d14 = abs(pos_map[p1][0] - pos_map[p4][0]) + abs(pos_map[p1][1] - pos_map[p4][1])
+    assert d12 == 1 and d14 == 1, f"L-shape broken: p1={pos_map[p1]}, p2={pos_map[p2]}, p4={pos_map[p4]}"
+
+    # Dissolve manual cluster -> pieces remain in pool
+    del_res = client.delete(f"/api/clusters/{cl_id}")
+    assert del_res.status_code == 200
+    st = client.get("/api/state").json()
+    assert len(st["clusters"]) == 0
+    assert len(st["pieces"]) == 6
+
+
+def test_real_photo_promote_cluster_to_30_border(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Promote the real touching 1x2 pair in batch_3_orig.jpg -> 30 pieces -> 1x30 border_only."""
+    real_img_path = BACKEND_ROOT / "session_data" / "batches" / "batch_3_orig.jpg"
+    if not real_img_path.exists():
+        pytest.skip("Real sample photo batch_3_orig.jpg not present")
+
+    monkeypatch.setenv("SKYSOLVER_DATA_DIR", str(tmp_path / "session_data"))
+    from fastapi.testclient import TestClient
+
+    import app.main as main_mod
+    from app.storage import SessionStore
+
+    main_mod.store = SessionStore(tmp_path / "session_data")
+    client = TestClient(main_mod.app)
+
+    img_bytes = real_img_path.read_bytes()
+    res = client.post(
+        "/api/batches",
+        files={"file": ("batch3.jpg", img_bytes, "image/jpeg")},
+        data={"mode": "auto_lab", "delta_e": "15", "shadow_suppress": "true"},
+    )
+    assert res.status_code == 200, res.text
+    batch = res.json()["batch"]
+    assert len(batch["piece_ids"]) == 28
+    assert len(batch["merged_blobs"]) >= 1
+    blob = batch["merged_blobs"][0]
+
+    prom = client.post(
+        f"/api/batches/{batch['id']}/promote-cluster",
+        json={"blob_id": blob["blob_id"], "rows": 1, "cols": 2},
+    )
+    assert prom.status_code == 200, prom.text
+    prom_data = prom.json()
+    assert len(prom_data["new_pieces"]) == 2
+    sub_ids = [p["id"] for p in prom_data["new_pieces"]]
+    # Internal seam between the 2 sub-pieces must be marked is_internal=True
+    assert any(e["is_internal"] for p in prom_data["new_pieces"] for e in p["edges"])
+
+    solve_res = client.post("/api/solve", json={"mode": "border_only"})
+    assert solve_res.status_code == 200, solve_res.text
+    solved = solve_res.json()
+    assert solved["mode_used"] == "border_only"
+    assert solved["rows"] == 1
+    assert solved["cols"] == 30
+    assert solved["placed_count"] == 30
+
+    pos_map = {c["piece_id"]: (c["row"], c["col"]) for c in solved["cells"] if c["piece_id"] is not None}
+    c0, c1 = pos_map[sub_ids[0]], pos_map[sub_ids[1]]
+    assert c0[0] == 0 and c1[0] == 0
+    assert abs(c0[1] - c1[1]) == 1, f"Promoted 1x2 cluster split apart: {c0} vs {c1}"

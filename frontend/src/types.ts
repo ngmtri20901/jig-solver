@@ -5,12 +5,35 @@ export interface HSVParams {
   v_min: number
 }
 
+export type SegmentMode = 'auto_lab' | 'sample_lab' | 'hsv'
+
+export interface SegmentParams {
+  mode: SegmentMode
+  delta_e: number
+  shadow_suppress: boolean
+  bg_samples: [number, number][]
+  hsv: HSVParams
+}
+
+export interface SegmentDebugStats {
+  mode: string
+  raw_contours: number
+  rejected_too_small: number
+  rejected_too_large: number
+  rejected_border: number
+  rejected_shape: number
+  kept: number
+  median_area: number
+  elapsed_ms: number
+}
+
 export interface EdgeData {
   edge_index: number // 0: Top, 1: Right, 2: Bottom, 3: Left
   edge_type: number // -1: Blank, 0: Flat, 1: Tab
   length: number
   curve: number[][]
   colors: number[][]
+  is_internal?: boolean
 }
 
 export interface PieceRecord {
@@ -26,6 +49,18 @@ export interface PieceRecord {
   edges: EdgeData[]
   mean_lab: number[]
   mean_hex: string
+  cluster_id?: number | null
+}
+
+export interface MergedBlobRecord {
+  blob_id: number
+  bbox: number[]
+  center_x_ratio: number
+  center_y_ratio: number
+  area: number
+  estimated_pieces: number
+  suggested_rows: number
+  suggested_cols: number
 }
 
 export interface BatchRecord {
@@ -33,11 +68,35 @@ export interface BatchRecord {
   created_at: string
   orig_url: string
   annotated_url: string
+  mask_url?: string | null
   width: number
   height: number
   scale_factor: number
   hsv_params: HSVParams
+  segment_params?: SegmentParams
+  debug_stats?: SegmentDebugStats | null
   piece_ids: number[]
+  merged_blobs?: MergedBlobRecord[]
+}
+
+export interface ClusterMember {
+  dr: number
+  dc: number
+  piece_id: number
+  rotation_deg: number
+}
+
+export interface ClusterRecord {
+  id: number
+  name: string
+  source: 'image_rect' | 'manual'
+  members: ClusterMember[]
+}
+
+export interface PromoteClusterResponse {
+  batch: BatchRecord
+  cluster: ClusterRecord
+  new_pieces: PieceRecord[]
 }
 
 export interface LockedCell {
@@ -65,6 +124,13 @@ export interface GridCell {
   candidates: CandidateItem[]
 }
 
+export type SolveMode = 'auto' | 'border_only' | 'grid_2d'
+
+export interface SolveRequest {
+  mode: SolveMode
+  target_cols: number | null
+}
+
 export interface SolveResponse {
   rows: number
   cols: number
@@ -74,6 +140,7 @@ export interface SolveResponse {
   locked_count: number
   backtracks_used: number
   elapsed_ms: number
+  mode_used?: string
 }
 
 export interface StateResponse {
@@ -81,6 +148,7 @@ export interface StateResponse {
   pieces: PieceRecord[]
   locked_grid: Record<string, LockedCell>
   last_solve: SolveResponse | null
+  clusters?: ClusterRecord[]
 }
 
 export interface BatchUploadResponse {

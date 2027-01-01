@@ -1,10 +1,14 @@
 import type {
   BatchUploadResponse,
-  HSVParams,
+  ClusterMember,
+  ClusterRecord,
   LockedCell,
   PieceRecord,
+  PromoteClusterResponse,
   SearchRequest,
   SearchResultItem,
+  SegmentParams,
+  SolveRequest,
   SolveResponse,
   StateResponse,
 } from './types'
@@ -29,14 +33,18 @@ export async function fetchState(): Promise<StateResponse> {
 
 export async function uploadBatch(
   file: File,
-  hsv: HSVParams
+  params: SegmentParams
 ): Promise<BatchUploadResponse> {
   const form = new FormData()
   form.append('file', file)
-  form.append('h_min', String(hsv.h_min))
-  form.append('h_max', String(hsv.h_max))
-  form.append('s_min', String(hsv.s_min))
-  form.append('v_min', String(hsv.v_min))
+  form.append('mode', params.mode)
+  form.append('delta_e', String(params.delta_e))
+  form.append('shadow_suppress', String(params.shadow_suppress))
+  form.append('bg_samples_json', JSON.stringify(params.bg_samples))
+  form.append('h_min', String(params.hsv.h_min))
+  form.append('h_max', String(params.hsv.h_max))
+  form.append('s_min', String(params.hsv.s_min))
+  form.append('v_min', String(params.hsv.v_min))
   return handleJson<BatchUploadResponse>(
     await fetch('/api/batches', { method: 'POST', body: form })
   )
@@ -44,13 +52,13 @@ export async function uploadBatch(
 
 export async function resegmentBatch(
   batchId: number,
-  hsv: HSVParams
+  params: SegmentParams
 ): Promise<BatchUploadResponse> {
   return handleJson<BatchUploadResponse>(
     await fetch(`/api/batches/${batchId}/resegment`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(hsv),
+      body: JSON.stringify(params),
     })
   )
 }
@@ -80,8 +88,20 @@ export async function deletePiece(pieceId: number): Promise<{ deleted: boolean }
   )
 }
 
-export async function runSolve(): Promise<SolveResponse> {
-  return handleJson<SolveResponse>(await fetch('/api/solve', { method: 'POST' }))
+export async function runSolve(req?: SolveRequest): Promise<SolveResponse> {
+  return handleJson<SolveResponse>(
+    await fetch('/api/solve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req ?? { mode: 'auto', target_cols: null }),
+    })
+  )
+}
+
+export async function clearGridLocks(): Promise<Record<string, LockedCell>> {
+  return handleJson<Record<string, LockedCell>>(
+    await fetch('/api/grid/locks', { method: 'DELETE' })
+  )
 }
 
 export async function setGridLock(params: {
@@ -97,6 +117,38 @@ export async function setGridLock(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
     })
+  )
+}
+
+export async function promoteCluster(
+  batchId: number,
+  params: { blob_id: number; rows: number; cols: number; name?: string }
+): Promise<PromoteClusterResponse> {
+  return handleJson<PromoteClusterResponse>(
+    await fetch(`/api/batches/${batchId}/promote-cluster`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    })
+  )
+}
+
+export async function createCluster(params: {
+  name?: string
+  members: ClusterMember[]
+}): Promise<ClusterRecord> {
+  return handleJson<ClusterRecord>(
+    await fetch('/api/clusters', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    })
+  )
+}
+
+export async function deleteCluster(clusterId: number): Promise<{ deleted: boolean }> {
+  return handleJson<{ deleted: boolean }>(
+    await fetch(`/api/clusters/${clusterId}`, { method: 'DELETE' })
   )
 }
 

@@ -1,18 +1,26 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .models import (
     BatchUploadResponse,
+    ClusterRecord,
+    CreateClusterRequest,
     HSVParams,
     LockedCell,
     LockGridRequest,
     PiecePatchRequest,
     PieceRecord,
+    PromoteClusterRequest,
+    PromoteClusterResponse,
     SearchRequest,
     SearchResultItem,
+    SegmentParams,
+    SolveRequest,
     SolveResponse,
     StateResponse,
 )
@@ -48,6 +56,10 @@ def get_state() -> StateResponse:
 @app.post("/api/batches", response_model=BatchUploadResponse)
 async def create_batch(
     file: UploadFile = File(...),
+    mode: str = Form("auto_lab"),
+    delta_e: float = Form(15.0),
+    shadow_suppress: bool = Form(True),
+    bg_samples_json: str = Form("[]"),
     h_min: int = Form(85),
     h_max: int = Form(140),
     s_min: int = Form(60),
@@ -61,14 +73,31 @@ async def create_batch(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Không đọc được ảnh: {exc}") from exc
 
+    try:
+        parsed_samples = json.loads(bg_samples_json) if bg_samples_json else []
+        if not isinstance(parsed_samples, list):
+            parsed_samples = []
+    except json.JSONDecodeError:
+        parsed_samples = []
+
+    if mode not in ("auto_lab", "sample_lab", "hsv"):
+        mode = "auto_lab"
+
     hsv_params = HSVParams(h_min=h_min, h_max=h_max, s_min=s_min, v_min=v_min)
-    batch, new_pieces = store.add_batch(img_bgr, hsv_params)
+    segment_params = SegmentParams(
+        mode=mode,  # type: ignore[arg-type]
+        delta_e=delta_e,
+        shadow_suppress=shadow_suppress,
+        bg_samples=parsed_samples,
+        hsv=hsv_params,
+    )
+    batch, new_pieces = store.add_batch(img_bgr, segment_params)
     return BatchUploadResponse(batch=batch, new_pieces=new_pieces)
 
 
 @app.post("/api/batches/{batch_id}/resegment", response_model=BatchUploadResponse)
-def resegment_batch(batch_id: int, hsv_params: HSVParams) -> BatchUploadResponse:
-    res = store.resegment_batch(batch_id, hsv_params)
+def resegment_batch(batch_id: int, segment_params: SegmentParams) -> BatchUploadResponse:
+    res = store.resegment_batch(batch_id, segment_params)
     if res is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy đợt #{batch_id}")
     batch, new_pieces = res
@@ -99,10 +128,47 @@ def delete_piece(piece_id: int) -> dict[str, bool]:
     return {"deleted": True}
 
 
+@app.post("/api/batches/{batch_id}/promote-cluster", response_model=PromoteClusterResponse)
+def promote_cluster(batch_id: int, req: PromoteClusterRequest) -> PromoteClusterResponse:
+    res = store.promote_cluster(batch_id, req)
+    if res is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Không tìm thấy cụm dính #{req.blob_id} trong đợt #{batch_id}",
+        )
+    return res
+
+
+@app.post("/api/clusters", response_model=ClusterRecord)
+def create_cluster(req: CreateClusterRequest) -> ClusterRecord:
+    try:
+        return store.create_manual_cluster(req)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/clusters/{cluster_id}")
+def delete_cluster(cluster_id: int) -> dict[str, bool]:
+    ok = store.delete_cluster(cluster_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy cụm #{cluster_id}")
+    return {"deleted": True}
+
+
 @app.post("/api/solve", response_model=SolveResponse)
-def run_solver() -> SolveResponse:
+def run_solver(req: SolveRequest | None = None) -> SolveResponse:
     state = store.get_state()
-    result = solve_puzzle(state.pieces, state.locked_grid)
+    mode = req.mode if req else "auto"
+    target_cols = req.target_cols if req else None
+    result = solve_puzzle(
+        state.pieces,
+        state.locked_grid,
+        mode=mode,
+        target_cols=target_cols,
+        clusters=state.clusters,
+    )
     store.save_solve(result)
     return result
 
@@ -113,6 +179,11 @@ def lock_grid_cell(req: LockGridRequest) -> dict[str, LockedCell]:
         return store.set_grid_lock(req)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/grid/locks", response_model=dict[str, LockedCell])
+def clear_all_locks() -> dict[str, LockedCell]:
+    return store.clear_locks()
 
 
 @app.post("/api/search", response_model=list[SearchResultItem])

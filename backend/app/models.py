@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from typing import Any, Literal
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class HSVParams(BaseModel):
@@ -11,12 +11,61 @@ class HSVParams(BaseModel):
     v_min: int = Field(default=20, ge=0, le=255)
 
 
+class SegmentDebugStats(BaseModel):
+    mode: str
+    raw_contours: int = 0
+    rejected_too_small: int = 0
+    rejected_too_large: int = 0
+    rejected_border: int = 0
+    rejected_shape: int = 0
+    kept: int = 0
+    median_area: float = 0.0
+    elapsed_ms: float = 0.0
+
+
+class SegmentParams(BaseModel):
+    mode: Literal["auto_lab", "sample_lab", "hsv"] = "auto_lab"
+    delta_e: float = Field(default=15.0, ge=4.0, le=60.0)
+    shadow_suppress: bool = True
+    bg_samples: list[list[float]] = Field(default_factory=list)
+    hsv: HSVParams = Field(default_factory=HSVParams)
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_legacy_hsv(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "mode" not in data and any(
+            k in data for k in ("h_min", "h_max", "s_min", "v_min")
+        ):
+            return {
+                "mode": "hsv",
+                "hsv": {
+                    "h_min": data.get("h_min", 85),
+                    "h_max": data.get("h_max", 140),
+                    "s_min": data.get("s_min", 60),
+                    "v_min": data.get("v_min", 20),
+                },
+            }
+        return data
+
+    @field_validator("bg_samples")
+    @classmethod
+    def validate_bg_samples(cls, v: list[list[float]]) -> list[list[float]]:
+        cleaned: list[list[float]] = []
+        for pt in v[:10]:
+            if len(pt) == 2:
+                xr = max(0.0, min(1.0, float(pt[0])))
+                yr = max(0.0, min(1.0, float(pt[1])))
+                cleaned.append([round(xr, 5), round(yr, 5)])
+        return cleaned
+
+
 class EdgeData(BaseModel):
     edge_index: int = Field(ge=0, le=3)  # 0: Top, 1: Right, 2: Bottom, 3: Left
     edge_type: int = Field(ge=-1, le=1)  # -1: Blank, 0: Flat, 1: Tab
     length: float
     curve: list[list[float]]  # 50x2 normalized coordinates
     colors: list[list[float]]  # 50x3 CIELAB border samples
+    is_internal: bool = False
 
 
 class PieceRecord(BaseModel):
@@ -32,6 +81,18 @@ class PieceRecord(BaseModel):
     edges: list[EdgeData]  # length 4, ordered 0..3
     mean_lab: list[float]
     mean_hex: str
+    cluster_id: int | None = None
+
+
+class MergedBlobRecord(BaseModel):
+    blob_id: int
+    bbox: list[int]
+    center_x_ratio: float
+    center_y_ratio: float
+    area: float
+    estimated_pieces: int = 2
+    suggested_rows: int = 1
+    suggested_cols: int = 2
 
 
 class BatchRecord(BaseModel):
@@ -39,11 +100,54 @@ class BatchRecord(BaseModel):
     created_at: str
     orig_url: str
     annotated_url: str
+    mask_url: str | None = None
     width: int
     height: int
     scale_factor: float
-    hsv_params: HSVParams
+    hsv_params: HSVParams = Field(default_factory=HSVParams)
+    segment_params: SegmentParams = Field(default_factory=SegmentParams)
+    debug_stats: SegmentDebugStats | None = None
     piece_ids: list[int] = Field(default_factory=list)
+    merged_blobs: list[MergedBlobRecord] = Field(default_factory=list)
+
+
+class ClusterMember(BaseModel):
+    dr: int = Field(ge=0)
+    dc: int = Field(ge=0)
+    piece_id: int
+    rotation_deg: int = 0
+
+    @field_validator("rotation_deg")
+    @classmethod
+    def validate_rotation(cls, v: int) -> int:
+        if v not in (0, 90, 180, 270):
+            raise ValueError("rotation_deg must be one of 0, 90, 180, 270")
+        return v
+
+
+class ClusterRecord(BaseModel):
+    id: int
+    name: str
+    source: Literal["image_rect", "manual"] = "manual"
+    members: list[ClusterMember] = Field(default_factory=list)
+
+
+class CreateClusterRequest(BaseModel):
+    name: str | None = None
+    members: list[ClusterMember]
+
+
+class PromoteClusterRequest(BaseModel):
+    blob_id: int
+    rows: int = Field(ge=1, le=8)
+    cols: int = Field(ge=1, le=8)
+    name: str | None = None
+
+
+class PromoteClusterResponse(BaseModel):
+    batch: BatchRecord
+    cluster: ClusterRecord
+    new_pieces: list[PieceRecord]
 
 
 class LockedCell(BaseModel):
@@ -76,6 +180,11 @@ class GridCell(BaseModel):
     candidates: list[CandidateItem] = Field(default_factory=list)
 
 
+class SolveRequest(BaseModel):
+    mode: Literal["auto", "border_only", "grid_2d"] = "auto"
+    target_cols: int | None = Field(default=None, ge=1, le=200)
+
+
 class SolveResponse(BaseModel):
     rows: int
     cols: int
@@ -85,6 +194,7 @@ class SolveResponse(BaseModel):
     locked_count: int
     backtracks_used: int
     elapsed_ms: float
+    mode_used: str = "grid_2d"
 
 
 class PiecePatchRequest(BaseModel):
@@ -134,6 +244,7 @@ class StateResponse(BaseModel):
     pieces: list[PieceRecord]
     locked_grid: dict[str, LockedCell]
     last_solve: SolveResponse | None = None
+    clusters: list[ClusterRecord] = Field(default_factory=list)
 
 
 class BatchUploadResponse(BaseModel):

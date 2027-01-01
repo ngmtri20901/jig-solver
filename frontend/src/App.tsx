@@ -6,7 +6,13 @@ import { InspectorTab } from './components/InspectorTab'
 import { ScanTab } from './components/ScanTab'
 import { SearchTab } from './components/SearchTab'
 import { TrayLocatorModal } from './components/TrayLocatorModal'
-import type { BatchRecord, LockedCell, PieceRecord, SolveResponse } from './types'
+import type {
+  BatchRecord,
+  ClusterRecord,
+  LockedCell,
+  PieceRecord,
+  SolveResponse,
+} from './types'
 
 type TabId = 'scan' | 'inspector' | 'assembler' | 'search'
 
@@ -14,6 +20,7 @@ export default function App() {
   const [tab, setTab] = useState<TabId>('scan')
   const [batches, setBatches] = useState<BatchRecord[]>([])
   const [pieces, setPieces] = useState<PieceRecord[]>([])
+  const [clusters, setClusters] = useState<ClusterRecord[]>([])
   const [lockedGrid, setLockedGrid] = useState<Record<string, LockedCell>>({})
   const [solveResult, setSolveResult] = useState<SolveResponse | null>(null)
   const [locatePiece, setLocatePiece] = useState<PieceRecord | null>(null)
@@ -24,6 +31,7 @@ export default function App() {
       const st = await fetchState()
       setBatches(st.batches)
       setPieces(st.pieces)
+      setClusters(st.clusters ?? [])
       setLockedGrid(st.locked_grid)
       if (st.last_solve) setSolveResult(st.last_solve)
       setLoadErr(null)
@@ -68,6 +76,8 @@ export default function App() {
           <InspectorTab
             pieces={pieces}
             batches={batches}
+            clusters={clusters}
+            lockedGrid={lockedGrid}
             onStateChanged={refreshState}
             onLocatePiece={(p) => setLocatePiece(p)}
           />

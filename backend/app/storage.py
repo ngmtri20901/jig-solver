@@ -9,14 +9,21 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .features import extract_piece_features
+from .features import extract_piece_features, extract_rect_cluster_features, measure_core_side
 from .models import (
     BatchRecord,
+    ClusterMember,
+    ClusterRecord,
+    CreateClusterRequest,
     EdgeData,
     HSVParams,
     LockedCell,
     LockGridRequest,
+    MergedBlobRecord,
     PieceRecord,
+    PromoteClusterRequest,
+    PromoteClusterResponse,
+    SegmentParams,
     SolveResponse,
     StateResponse,
 )
@@ -36,10 +43,12 @@ class SessionStore:
 
         self.batches: dict[int, BatchRecord] = {}
         self.pieces: dict[int, PieceRecord] = {}
+        self.clusters: dict[int, ClusterRecord] = {}
         self.locked_grid: dict[str, LockedCell] = {}
         self.last_solve: SolveResponse | None = None
         self.next_batch_id: int = 1
         self.next_piece_id: int = 1
+        self.next_cluster_id: int = 1
 
         self.ensure_dirs()
         self.load()
@@ -59,6 +68,7 @@ class SessionStore:
                 return
             self.next_batch_id = int(raw.get("next_batch_id", 1))
             self.next_piece_id = int(raw.get("next_piece_id", 1))
+            self.next_cluster_id = int(raw.get("next_cluster_id", 1))
             self.batches = {
                 int(b["id"]): BatchRecord.model_validate(b)
                 for b in raw.get("batches", [])
@@ -66,6 +76,10 @@ class SessionStore:
             self.pieces = {
                 int(p["id"]): PieceRecord.model_validate(p)
                 for p in raw.get("pieces", [])
+            }
+            self.clusters = {
+                int(c["id"]): ClusterRecord.model_validate(c)
+                for c in raw.get("clusters", [])
             }
             self.locked_grid = {
                 k: LockedCell.model_validate(v)
@@ -80,8 +94,10 @@ class SessionStore:
         payload = {
             "next_batch_id": self.next_batch_id,
             "next_piece_id": self.next_piece_id,
+            "next_cluster_id": self.next_cluster_id,
             "batches": [b.model_dump() for b in sorted(self.batches.values(), key=lambda x: x.id)],
             "pieces": [p.model_dump() for p in sorted(self.pieces.values(), key=lambda x: x.id)],
+            "clusters": [c.model_dump() for c in sorted(self.clusters.values(), key=lambda x: x.id)],
             "locked_grid": {k: v.model_dump() for k, v in self.locked_grid.items()},
             "last_solve": self.last_solve.model_dump() if self.last_solve else None,
         }
@@ -96,18 +112,31 @@ class SessionStore:
                 pieces=sorted(self.pieces.values(), key=lambda x: x.id),
                 locked_grid=dict(self.locked_grid),
                 last_solve=self.last_solve,
+                clusters=sorted(self.clusters.values(), key=lambda x: x.id),
             )
 
     def _extract_and_store_batch(
-        self, batch_id: int, img_bgr: np.ndarray, hsv_params: HSVParams, save_orig: bool
+        self, batch_id: int, img_bgr: np.ndarray, segment_params: SegmentParams, save_orig: bool
     ) -> tuple[BatchRecord, list[PieceRecord]]:
         orig_path = self.batches_dir / f"batch_{batch_id}_orig.jpg"
         ann_path = self.batches_dir / f"batch_{batch_id}_annotated.jpg"
+        mask_path = self.batches_dir / f"batch_{batch_id}_mask.png"
         if save_orig:
             cv2.imwrite(str(orig_path), img_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
 
-        seg_items, scale_factor = segment_batch(img_bgr, hsv_params)
+        seg_res = segment_batch(img_bgr, segment_params)
+        seg_items = seg_res.pieces_meta
+        scale_factor = seg_res.scale_factor
+        # Override scale_factor using tab-free core body side length so border
+        # batches (3 tabs) and interior batches (4 tabs) normalize identically.
+        if seg_items:
+            core_sides = [measure_core_side(item["contour"]) for item in seg_items]
+            median_core = float(np.median(np.array(core_sides, dtype=np.float64)))
+            scale_factor = 200.0 / max(median_core, 1.0)
         new_pieces: list[PieceRecord] = []
+
+        cv2.imwrite(str(mask_path), seg_res.fg_mask)
+        ts = int(datetime.now(timezone.utc).timestamp() * 1000)
 
         for item in seg_items:
             pid = self.next_piece_id
@@ -127,7 +156,7 @@ class SessionStore:
             rec = PieceRecord(
                 id=pid,
                 batch_id=batch_id,
-                crop_url=f"/session_data/pieces/{crop_filename}",
+                crop_url=f"/session_data/pieces/{crop_filename}?v={ts}",
                 center_x=round(float(item["center_x"]), 2),
                 center_y=round(float(item["center_y"]), 2),
                 center_x_ratio=round(float(item["center_x_ratio"]), 5),
@@ -141,34 +170,78 @@ class SessionStore:
             self.pieces[pid] = rec
             new_pieces.append(rec)
 
-        annotated = render_annotated_image(img_bgr, seg_items)
+        # Persist merged_blobs metadata and contours for one-tap super-piece promotion
+        h, w = img_bgr.shape[:2]
+        med_area = max(float(seg_res.debug_stats.median_area), 1.0)
+        merged_blobs: list[MergedBlobRecord] = []
+        blobs_contours_map: dict[str, list[list[int]]] = {}
+        merged_blob_ids: list[int] = []
+        for idx, cnt in enumerate(seg_res.rejected_merged_contours, 1):
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            b_area = float(cv2.contourArea(cnt))
+            est = max(2, int(round(b_area / med_area)))
+            if bw >= bh * 1.35:
+                s_rows, s_cols = 1, est
+            elif bh >= bw * 1.35:
+                s_rows, s_cols = est, 1
+            else:
+                s_rows = max(1, int(round(np.sqrt(est))))
+                s_cols = max(1, int(round(est / float(s_rows))))
+            merged_blobs.append(
+                MergedBlobRecord(
+                    blob_id=idx,
+                    bbox=[int(bx), int(by), int(bw), int(bh)],
+                    center_x_ratio=round((bx + bw * 0.5) / float(w), 5),
+                    center_y_ratio=round((by + bh * 0.5) / float(h), 5),
+                    area=round(b_area, 1),
+                    estimated_pieces=est,
+                    suggested_rows=min(8, s_rows),
+                    suggested_cols=min(8, s_cols),
+                )
+            )
+            blobs_contours_map[str(idx)] = cnt.reshape(-1, 2).tolist()
+            merged_blob_ids.append(idx)
+
+        blobs_path = self.batches_dir / f"batch_{batch_id}_blobs.json"
+        blobs_path.write_text(json.dumps(blobs_contours_map), encoding="utf-8")
+
+        annotated = render_annotated_image(
+            img_bgr,
+            seg_items,
+            rejected_merged_contours=seg_res.rejected_merged_contours,
+            merged_blob_ids=merged_blob_ids,
+        )
         cv2.imwrite(str(ann_path), annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
 
-        h, w = img_bgr.shape[:2]
-        ts = int(datetime.now(timezone.utc).timestamp())
         batch = BatchRecord(
             id=batch_id,
             created_at=datetime.now(timezone.utc).isoformat(),
             orig_url=f"/session_data/batches/batch_{batch_id}_orig.jpg?v={ts}",
             annotated_url=f"/session_data/batches/batch_{batch_id}_annotated.jpg?v={ts}",
+            mask_url=f"/session_data/batches/batch_{batch_id}_mask.png?v={ts}",
             width=w,
             height=h,
             scale_factor=round(float(scale_factor), 5),
-            hsv_params=hsv_params,
+            hsv_params=segment_params.hsv,
+            segment_params=segment_params,
+            debug_stats=seg_res.debug_stats,
             piece_ids=[p.id for p in new_pieces],
+            merged_blobs=merged_blobs,
         )
         self.batches[batch_id] = batch
         self._save_locked()
         return batch, new_pieces
 
-    def add_batch(self, img_bgr: np.ndarray, hsv_params: HSVParams) -> tuple[BatchRecord, list[PieceRecord]]:
+    def add_batch(
+        self, img_bgr: np.ndarray, segment_params: SegmentParams
+    ) -> tuple[BatchRecord, list[PieceRecord]]:
         with self._lock:
             batch_id = self.next_batch_id
             self.next_batch_id += 1
-            return self._extract_and_store_batch(batch_id, img_bgr, hsv_params, save_orig=True)
+            return self._extract_and_store_batch(batch_id, img_bgr, segment_params, save_orig=True)
 
     def resegment_batch(
-        self, batch_id: int, hsv_params: HSVParams
+        self, batch_id: int, segment_params: SegmentParams
     ) -> tuple[BatchRecord, list[PieceRecord]] | None:
         with self._lock:
             old_batch = self.batches.get(batch_id)
@@ -181,8 +254,9 @@ class SessionStore:
             if img_bgr is None:
                 return None
 
-            # Remove previous pieces of this batch and any locks referencing them
+            # Remove previous pieces of this batch, any clusters referencing them, and locks
             old_ids = set(old_batch.piece_ids)
+            self._remove_pieces_from_clusters_locked(old_ids)
             for pid in old_ids:
                 self.pieces.pop(pid, None)
                 crop_path = self.pieces_dir / f"piece_{pid}.png"
@@ -193,7 +267,212 @@ class SessionStore:
             }
             self.last_solve = None
 
-            return self._extract_and_store_batch(batch_id, img_bgr, hsv_params, save_orig=False)
+            return self._extract_and_store_batch(
+                batch_id, img_bgr, segment_params, save_orig=False
+            )
+
+    def _remove_pieces_from_clusters_locked(self, removed_ids: set[int]) -> None:
+        to_delete: list[int] = []
+        for cid, cl in self.clusters.items():
+            if any(m.piece_id in removed_ids for m in cl.members):
+                to_delete.append(cid)
+        for cid in to_delete:
+            cl = self.clusters.pop(cid)
+            for m in cl.members:
+                if m.piece_id in self.pieces:
+                    self.pieces[m.piece_id].cluster_id = None
+
+    def _rerender_batch_annotated_locked(self, batch: BatchRecord) -> None:
+        orig_path = self.batches_dir / f"batch_{batch.id}_orig.jpg"
+        ann_path = self.batches_dir / f"batch_{batch.id}_annotated.jpg"
+        blobs_path = self.batches_dir / f"batch_{batch.id}_blobs.json"
+        if not orig_path.exists():
+            return
+        img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            return
+        pieces_meta = []
+        for pid in batch.piece_ids:
+            p = self.pieces.get(pid)
+            if p is None:
+                continue
+            bx, by, bw, bh = p.bbox
+            rect_cnt = np.array(
+                [[[bx, by]], [[bx + bw, by]], [[bx + bw, by + bh]], [[bx, by + bh]]],
+                dtype=np.int32,
+            )
+            pieces_meta.append(
+                {
+                    "id": p.id,
+                    "contour": rect_cnt,
+                    "bbox": p.bbox,
+                    "center_x": p.center_x,
+                    "center_y": p.center_y,
+                }
+            )
+        rem_cnts: list[np.ndarray] = []
+        rem_ids: list[int] = []
+        if blobs_path.exists():
+            blobs_map = json.loads(blobs_path.read_text(encoding="utf-8"))
+            for mb in batch.merged_blobs:
+                pts = blobs_map.get(str(mb.blob_id))
+                if pts:
+                    rem_cnts.append(np.array(pts, dtype=np.int32).reshape(-1, 1, 2))
+                    rem_ids.append(mb.blob_id)
+        annotated = render_annotated_image(
+            img_bgr, pieces_meta, rejected_merged_contours=rem_cnts, merged_blob_ids=rem_ids
+        )
+        cv2.imwrite(str(ann_path), annotated, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+        batch.annotated_url = f"/session_data/batches/batch_{batch.id}_annotated.jpg?v={ts}"
+
+    def promote_cluster(
+        self, batch_id: int, req: PromoteClusterRequest
+    ) -> PromoteClusterResponse | None:
+        with self._lock:
+            batch = self.batches.get(batch_id)
+            if batch is None:
+                return None
+            blobs_path = self.batches_dir / f"batch_{batch_id}_blobs.json"
+            orig_path = self.batches_dir / f"batch_{batch_id}_orig.jpg"
+            if not blobs_path.exists() or not orig_path.exists():
+                return None
+            blobs_map = json.loads(blobs_path.read_text(encoding="utf-8"))
+            raw_pts = blobs_map.get(str(req.blob_id))
+            if not raw_pts:
+                return None
+            img_bgr = cv2.imread(str(orig_path), cv2.IMREAD_COLOR)
+            if img_bgr is None:
+                return None
+
+            contour = np.array(raw_pts, dtype=np.int32).reshape(-1, 1, 2)
+            sub_items = extract_rect_cluster_features(
+                img_bgr, contour, req.rows, req.cols, batch.scale_factor
+            )
+
+            cluster_id = self.next_cluster_id
+            self.next_cluster_id += 1
+            ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+            new_pieces: list[PieceRecord] = []
+            members: list[ClusterMember] = []
+
+            for sub in sub_items:
+                pid = self.next_piece_id
+                self.next_piece_id += 1
+                crop_filename = f"piece_{pid}.png"
+                crop_path = self.pieces_dir / crop_filename
+                crop_bgra = cv2.cvtColor(sub["crop_rgba"], cv2.COLOR_RGBA2BGRA)
+                cv2.imwrite(str(crop_path), crop_bgra)
+                edges = [EdgeData.model_validate(ed) for ed in sub["edges"]]
+                rec = PieceRecord(
+                    id=pid,
+                    batch_id=batch_id,
+                    crop_url=f"/session_data/pieces/{crop_filename}?v={ts}",
+                    center_x=round(float(sub["center_x"]), 2),
+                    center_y=round(float(sub["center_y"]), 2),
+                    center_x_ratio=round(float(sub["center_x_ratio"]), 5),
+                    center_y_ratio=round(float(sub["center_y_ratio"]), 5),
+                    bbox=sub["bbox"],
+                    area=round(float(sub["area"]), 2),
+                    edges=edges,
+                    mean_lab=sub["mean_lab"],
+                    mean_hex=sub["mean_hex"],
+                    cluster_id=cluster_id,
+                )
+                self.pieces[pid] = rec
+                batch.piece_ids.append(pid)
+                new_pieces.append(rec)
+                members.append(
+                    ClusterMember(dr=sub["dr"], dc=sub["dc"], piece_id=pid, rotation_deg=0)
+                )
+
+            cluster_name = (req.name or "").strip() or f"Cụm {req.rows}×{req.cols} (Dinh #{req.blob_id})"
+            cluster = ClusterRecord(
+                id=cluster_id,
+                name=cluster_name,
+                source="image_rect",
+                members=members,
+            )
+            self.clusters[cluster_id] = cluster
+
+            # Remove promoted blob from batch metadata
+            batch.merged_blobs = [mb for mb in batch.merged_blobs if mb.blob_id != req.blob_id]
+            blobs_map.pop(str(req.blob_id), None)
+            blobs_path.write_text(json.dumps(blobs_map), encoding="utf-8")
+            self._rerender_batch_annotated_locked(batch)
+            self.last_solve = None
+            self._save_locked()
+            return PromoteClusterResponse(batch=batch, cluster=cluster, new_pieces=new_pieces)
+
+    def create_manual_cluster(self, req: CreateClusterRequest) -> ClusterRecord:
+        with self._lock:
+            if len(req.members) < 2:
+                raise ValueError("Cụm cần ít nhất 2 mảnh")
+            seen_pids: set[int] = set()
+            seen_pos: set[tuple[int, int]] = set()
+            for m in req.members:
+                if m.piece_id not in self.pieces:
+                    raise KeyError(f"Không tìm thấy mảnh #{m.piece_id}")
+                if m.piece_id in seen_pids:
+                    raise ValueError(f"Mảnh #{m.piece_id} bị lặp trong cụm")
+                if self.pieces[m.piece_id].cluster_id is not None:
+                    raise ValueError(f"Mảnh #{m.piece_id} đã thuộc cụm khác")
+                if (m.dr, m.dc) in seen_pos:
+                    raise ValueError(f"Trùng tọa độ ({m.dr},{m.dc}) trong cụm")
+                seen_pids.add(m.piece_id)
+                seen_pos.add((m.dr, m.dc))
+
+            min_dr = min(m.dr for m in req.members)
+            min_dc = min(m.dc for m in req.members)
+            norm_members = [
+                ClusterMember(
+                    dr=m.dr - min_dr,
+                    dc=m.dc - min_dc,
+                    piece_id=m.piece_id,
+                    rotation_deg=m.rotation_deg,
+                )
+                for m in req.members
+            ]
+            cluster_id = self.next_cluster_id
+            self.next_cluster_id += 1
+            cluster_name = (req.name or "").strip() or f"Cụm C{cluster_id} ({len(norm_members)} mảnh)"
+            cluster = ClusterRecord(
+                id=cluster_id,
+                name=cluster_name,
+                source="manual",
+                members=norm_members,
+            )
+            self.clusters[cluster_id] = cluster
+            for m in norm_members:
+                self.pieces[m.piece_id].cluster_id = cluster_id
+            self.last_solve = None
+            self._save_locked()
+            return cluster
+
+    def delete_cluster(self, cluster_id: int) -> bool:
+        with self._lock:
+            cluster = self.clusters.pop(cluster_id, None)
+            if cluster is None:
+                return False
+            if cluster.source == "image_rect":
+                rm_ids = {m.piece_id for m in cluster.members}
+                for pid in rm_ids:
+                    p = self.pieces.pop(pid, None)
+                    if p is not None:
+                        b = self.batches.get(p.batch_id)
+                        if b and pid in b.piece_ids:
+                            b.piece_ids = [x for x in b.piece_ids if x != pid]
+                    (self.pieces_dir / f"piece_{pid}.png").unlink(missing_ok=True)
+                self.locked_grid = {
+                    k: v for k, v in self.locked_grid.items() if v.piece_id not in rm_ids
+                }
+            else:
+                for m in cluster.members:
+                    if m.piece_id in self.pieces:
+                        self.pieces[m.piece_id].cluster_id = None
+            self.last_solve = None
+            self._save_locked()
+            return True
 
     def delete_batch(self, batch_id: int) -> bool:
         with self._lock:
@@ -201,6 +480,7 @@ class SessionStore:
             if batch is None:
                 return False
             old_ids = set(batch.piece_ids)
+            self._remove_pieces_from_clusters_locked(old_ids)
             for pid in old_ids:
                 self.pieces.pop(pid, None)
                 (self.pieces_dir / f"piece_{pid}.png").unlink(missing_ok=True)
@@ -209,6 +489,8 @@ class SessionStore:
             }
             (self.batches_dir / f"batch_{batch_id}_orig.jpg").unlink(missing_ok=True)
             (self.batches_dir / f"batch_{batch_id}_annotated.jpg").unlink(missing_ok=True)
+            (self.batches_dir / f"batch_{batch_id}_mask.png").unlink(missing_ok=True)
+            (self.batches_dir / f"batch_{batch_id}_blobs.json").unlink(missing_ok=True)
             self.last_solve = None
             self._save_locked()
             return True
@@ -228,6 +510,7 @@ class SessionStore:
             piece = self.pieces.pop(piece_id, None)
             if piece is None:
                 return False
+            self._remove_pieces_from_clusters_locked({piece_id})
             batch = self.batches.get(piece.batch_id)
             if batch and piece_id in batch.piece_ids:
                 batch.piece_ids = [pid for pid in batch.piece_ids if pid != piece_id]
@@ -276,6 +559,16 @@ class SessionStore:
                 self.last_solve.locked_count = len(self.locked_grid)
             self._save_locked()
             return dict(self.locked_grid)
+
+    def clear_locks(self) -> dict[str, LockedCell]:
+        with self._lock:
+            self.locked_grid = {}
+            if self.last_solve is not None:
+                for cell in self.last_solve.cells:
+                    cell.locked = False
+                self.last_solve.locked_count = 0
+            self._save_locked()
+            return {}
 
     def save_solve(self, result: SolveResponse) -> None:
         with self._lock:
