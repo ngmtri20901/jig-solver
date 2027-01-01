@@ -188,7 +188,7 @@ export function ScanTab({ batches, onStateChanged }: Props) {
   const debugStats = activeBatch?.debug_stats ?? null
 
   return (
-    <div className="flex flex-col h-full overflow-y-auto px-3 pt-3 pb-24 space-y-3">
+    <div className="h-full overflow-y-auto px-3 pt-3 pb-24 space-y-3">
       {/* Capture / Gallery dual buttons */}
       <ImageSourceButtons
         onSelectFile={handleUploadFile}

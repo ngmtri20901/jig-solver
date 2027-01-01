@@ -216,7 +216,7 @@ export function BoardTab({ boardContext, onStateChanged }: Props) {
   }
 
   return (
-    <div className="flex flex-col h-full overflow-y-auto px-3 pt-3 pb-24 space-y-3">
+    <div className="h-full overflow-y-auto px-3 pt-3 pb-24 space-y-3">
       {/* Sub-tab switch */}
       <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-900 border border-slate-800">
         <button

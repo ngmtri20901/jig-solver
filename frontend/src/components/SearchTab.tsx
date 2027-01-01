@@ -54,7 +54,7 @@ export function SearchTab({ pieces, onLocatePiece }: Props) {
   }
 
   return (
-    <div className="flex flex-col h-full overflow-y-auto px-3 pt-3 pb-24 space-y-3">
+    <div className="h-full overflow-y-auto px-3 pt-3 pb-24 space-y-3">
       <div className="p-4 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">
         <div className="text-xs text-slate-400 text-center">
           Chạm 4 cạnh để xoay vòng: <strong className="text-slate-200">? → + → - → |</strong>
