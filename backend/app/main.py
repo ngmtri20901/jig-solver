@@ -235,17 +235,39 @@ def delete_cluster(cluster_id: int) -> dict[str, bool]:
     return {"deleted": True}
 
 
+@app.post("/api/reference-board")
+async def upload_reference_board(file: UploadFile = File(...)) -> dict[str, str]:
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="File ảnh trống")
+    try:
+        img_bgr = decode_and_orient_image(image_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Không đọc được ảnh: {exc}") from exc
+    url = store.set_reference_board(img_bgr)
+    return {"reference_board_url": url}
+
+
+@app.delete("/api/reference-board")
+def remove_reference_board() -> dict[str, bool]:
+    deleted = store.delete_reference_board()
+    return {"deleted": deleted}
+
+
 @app.post("/api/solve", response_model=SolveResponse)
 def run_solver(req: SolveRequest | None = None) -> SolveResponse:
     state = store.get_state()
-    mode = req.mode if req else "auto"
-    target_cols = req.target_cols if req else None
+    r = req or SolveRequest()
     result = solve_puzzle(
         state.pieces,
         state.locked_grid,
-        mode=mode,
-        target_cols=target_cols,
+        mode=r.mode,
+        target_cols=r.target_cols,
         clusters=state.clusters,
+        w_shape=r.w_shape,
+        w_color=r.w_color,
+        length_tol=r.length_tol,
+        beam_width=r.beam_width,
     )
     store.save_solve(result)
     return result

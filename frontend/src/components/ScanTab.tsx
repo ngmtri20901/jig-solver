@@ -1,6 +1,13 @@
 import { useRef, useState } from 'react'
 import { Camera, Pipette, RefreshCw, Sliders, Trash2 } from 'lucide-react'
-import { deleteBatch, promoteCluster, resegmentBatch, uploadBatch } from '../api'
+import {
+  deleteBatch,
+  deleteReferenceBoard,
+  promoteCluster,
+  resegmentBatch,
+  uploadBatch,
+  uploadReferenceBoard,
+} from '../api'
 import type {
   BatchRecord,
   HSVParams,
@@ -11,6 +18,7 @@ import type {
 
 interface Props {
   batches: BatchRecord[]
+  referenceBoardUrl: string | null
   onStateChanged: () => Promise<void>
 }
 
@@ -43,8 +51,9 @@ function batchToSegParams(b: BatchRecord): SegmentParams {
   }
 }
 
-export function ScanTab({ batches, onStateChanged }: Props) {
+export function ScanTab({ batches, referenceBoardUrl, onStateChanged }: Props) {
   const fileRef = useRef<HTMLInputElement>(null)
+  const refFileRef = useRef<HTMLInputElement>(null)
   const [segParams, setSegParams] = useState<SegmentParams>(DEFAULT_SEG_PARAMS)
   const [selectedBatchId, setSelectedBatchId] = useState<number | null>(null)
   const [viewMode, setViewMode] = useState<ViewMode>('annotated')
@@ -175,6 +184,39 @@ export function ScanTab({ batches, onStateChanged }: Props) {
     }
   }
 
+  async function handleReferenceUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setBusy(true)
+    setErr(null)
+    setMsg(null)
+    try {
+      await uploadReferenceBoard(file)
+      setMsg('Đã lưu ảnh tranh mẫu (Reference Board) cho AI / MCP đối chiếu.')
+      await onStateChanged()
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Lỗi lưu ảnh mẫu')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDeleteReference() {
+    if (!confirm('Xóa ảnh tranh mẫu hiện tại?')) return
+    setBusy(true)
+    setErr(null)
+    try {
+      await deleteReferenceBoard()
+      setMsg('Đã xóa ảnh tranh mẫu.')
+      await onStateChanged()
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : 'Lỗi xóa ảnh mẫu')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const displayedImgUrl = activeBatch
     ? viewMode === 'mask' && activeBatch.mask_url
       ? activeBatch.mask_url
@@ -215,6 +257,54 @@ export function ScanTab({ batches, onStateChanged }: Props) {
           {err}
         </div>
       )}
+
+      {/* Reference Board Card (for AI/MCP visual comparison) */}
+      <input
+        ref={refFileRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handleReferenceUpload}
+        className="hidden"
+      />
+      <div className="p-3 rounded-2xl bg-slate-900 border border-slate-800 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold text-slate-200">
+              Ảnh tranh mẫu đang lắp (Reference cho AI/MCP)
+            </div>
+            <div className="text-[11px] text-slate-400">
+              Chụp toàn bộ tranh để AI đối chiếu chuyển sắc & khoảng trống qua MCP
+            </div>
+          </div>
+          {referenceBoardUrl && (
+            <button
+              onClick={handleDeleteReference}
+              disabled={busy}
+              className="p-2 rounded-lg bg-slate-800 text-rose-300 active:bg-rose-950 shrink-0"
+              aria-label="Xóa ảnh mẫu"
+              title="Xóa ảnh mẫu"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+        {referenceBoardUrl && (
+          <img
+            src={referenceBoardUrl}
+            alt="Ảnh tranh mẫu"
+            className="w-full max-h-40 object-cover rounded-xl border border-slate-700"
+          />
+        )}
+        <button
+          onClick={() => refFileRef.current?.click()}
+          disabled={busy}
+          className="w-full py-2.5 px-3 rounded-xl bg-slate-800 active:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-60"
+        >
+          <Camera className="w-4 h-4 text-sky-400" />
+          {referenceBoardUrl ? 'Chụp lại / Thay ảnh mẫu' : 'Chụp / Đặt làm ảnh mẫu'}
+        </button>
+      </div>
 
       {/* Segmentation Controls */}
       <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800 space-y-3">

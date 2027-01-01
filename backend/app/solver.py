@@ -238,12 +238,14 @@ def _solve_top_row_beam(
     edge_to_idx: dict[tuple[int, int], int],
     max_cols_override: int | None = None,
     border_only_mode: bool = False,
+    beam_width: int = BEAM_WIDTH,
 ) -> tuple[list[tuple[int, int, int, int, float, bool]], int]:
     """
-    Stage A: Assemble row 0 from left to right using Beam Search (width=10),
+    Stage A: Assemble row 0 from left to right using Beam Search (width=beam_width),
     treating 1xk border clusters as atomic rigid units.
     Returns (list of (row_off, col, piece_id, rotation_deg, edge_cost, is_bb), width).
     """
+    beam_width = max(1, int(beam_width))
     row0_locks = {c: v for (r, c), v in locks.items() if r == 0}
     max_locked_col = max((c for (_, c) in locks.keys()), default=-1)
     locked_elsewhere = {v.piece_id for (r, _), v in locks.items() if r > 0}
@@ -301,14 +303,14 @@ def _solve_top_row_beam(
             else:
                 non_corners.append((u, upids))
         starts = corners if corners else non_corners
-        for u, upids in starts[: max(BEAM_WIDTH * 2, 20)]:
+        for u, upids in starts[: max(beam_width * 2, 20)]:
             seq = [(dr, dc, pid, rot, 0.0, False) for dr, dc, pid, rot in u[1]]
             initial_states.append((0.0, u[0], seq, set(upids)))
 
     if not initial_states:
         return [], 0
 
-    beam = initial_states[: max(BEAM_WIDTH * 2, len(initial_states))]
+    beam = initial_states[: max(beam_width * 2, len(initial_states))]
     complete_states: list[tuple[float, int, list[tuple[int, int, int, int, float, bool]], set[int]]] = []
 
     for _ in range(max_width):
@@ -382,7 +384,7 @@ def _solve_top_row_beam(
         if not next_beam:
             break
         next_beam.sort(key=lambda item: (item[0] / float(max(item[1] - 1, 1)), -item[1]))
-        beam = next_beam[:BEAM_WIDTH]
+        beam = next_beam[:beam_width]
 
     candidates_final = beam + complete_states
     if not candidates_final:
@@ -464,6 +466,10 @@ def solve_puzzle(
     mode: Literal["auto", "border_only", "grid_2d"] = "auto",
     target_cols: int | None = None,
     clusters: list[ClusterRecord] | None = None,
+    w_shape: float = 0.7,
+    w_color: float = 0.3,
+    length_tol: float = 0.12,
+    beam_width: int = BEAM_WIDTH,
 ) -> SolveResponse:
     """
     Step 5: Global Auto-Assembly Solver with unified rigid Cluster support.
@@ -498,7 +504,12 @@ def solve_puzzle(
     free_clusters = [cl for cl in valid_clusters if cl.id not in anchored_cluster_ids]
     free_cluster_pids = {m.piece_id for cl in free_clusters for m in cl.members}
 
-    cost_matrix, best_buddies, edge_to_idx = build_cost_matrix(pieces)
+    cost_matrix, best_buddies, edge_to_idx = build_cost_matrix(
+        pieces,
+        w_shape=w_shape,
+        w_color=w_color,
+        length_tol=length_tol,
+    )
 
     flat_piece_ids = [
         p.id
@@ -544,6 +555,7 @@ def solve_puzzle(
             edge_to_idx,
             max_cols_override=beam_cap,
             border_only_mode=(mode_used == "border_only"),
+            beam_width=beam_width,
         )
 
     if width <= 0:

@@ -26,6 +26,7 @@ export default function App() {
   const [clusters, setClusters] = useState<ClusterRecord[]>([])
   const [lockedGrid, setLockedGrid] = useState<Record<string, LockedCell>>({})
   const [solveResult, setSolveResult] = useState<SolveResponse | null>(null)
+  const [referenceBoardUrl, setReferenceBoardUrl] = useState<string | null>(null)
   const [locatePiece, setLocatePiece] = useState<PieceRecord | null>(null)
   const [loadErr, setLoadErr] = useState<string | null>(null)
 
@@ -36,6 +37,7 @@ export default function App() {
       setPieces(st.pieces)
       setClusters(st.clusters ?? [])
       setLockedGrid(st.locked_grid)
+      setReferenceBoardUrl(st.reference_board_url ?? null)
       if (st.last_solve) setSolveResult(st.last_solve)
       setLoadErr(null)
     } catch (ex) {
@@ -129,7 +131,11 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 overflow-hidden relative">
         {tab === 'scan' && (
-          <ScanTab batches={batches} onStateChanged={refreshState} />
+          <ScanTab
+            batches={batches}
+            referenceBoardUrl={referenceBoardUrl}
+            onStateChanged={refreshState}
+          />
         )}
         {tab === 'inspector' && (
           <InspectorTab

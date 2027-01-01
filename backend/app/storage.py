@@ -3,11 +3,48 @@ from __future__ import annotations
 import json
 import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
 
 import cv2
 import numpy as np
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+class _InterProcessFileLock:
+    """Lightweight cross-process advisory lock using state.lock."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+
+    @contextmanager
+    def acquire(self) -> Iterator[None]:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a+b") as fh:
+            if os.name == "nt":
+                fh.seek(0)
+                if self.lock_path.stat().st_size == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 from .features import extract_piece_features, extract_rect_cluster_features, measure_core_side
 from .models import (
@@ -31,7 +68,7 @@ from .segmentation import render_annotated_image, segment_batch
 
 
 class SessionStore:
-    """Thread-safe local JSON + PNG persistence under session_data/."""
+    """Thread-safe and cross-process-safe local JSON + PNG persistence under session_data/."""
 
     def __init__(self, base_dir: str | Path | None = None) -> None:
         env_dir = os.environ.get("SKYSOLVER_DATA_DIR")
@@ -39,13 +76,17 @@ class SessionStore:
         self.batches_dir = self.base_dir / "batches"
         self.pieces_dir = self.base_dir / "pieces"
         self.state_path = self.base_dir / "state.json"
+        self.reference_path = self.base_dir / "reference_board.jpg"
+        self._file_lock = _InterProcessFileLock(self.base_dir / "state.lock")
         self._lock = threading.Lock()
+        self._last_mtime_ns: int = -1
 
         self.batches: dict[int, BatchRecord] = {}
         self.pieces: dict[int, PieceRecord] = {}
         self.clusters: dict[int, ClusterRecord] = {}
         self.locked_grid: dict[str, LockedCell] = {}
         self.last_solve: SolveResponse | None = None
+        self.reference_board_url: str | None = None
         self.next_batch_id: int = 1
         self.next_piece_id: int = 1
         self.next_cluster_id: int = 1
@@ -58,38 +99,55 @@ class SessionStore:
         self.batches_dir.mkdir(parents=True, exist_ok=True)
         self.pieces_dir.mkdir(parents=True, exist_ok=True)
 
+    def _load_from_disk_locked(self) -> None:
+        if not self.state_path.exists():
+            self._last_mtime_ns = -1
+            return
+        try:
+            st = self.state_path.stat()
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return
+        self.next_batch_id = int(raw.get("next_batch_id", 1))
+        self.next_piece_id = int(raw.get("next_piece_id", 1))
+        self.next_cluster_id = int(raw.get("next_cluster_id", 1))
+        self.batches = {
+            int(b["id"]): BatchRecord.model_validate(b)
+            for b in raw.get("batches", [])
+        }
+        self.pieces = {
+            int(p["id"]): PieceRecord.model_validate(p)
+            for p in raw.get("pieces", [])
+        }
+        self.clusters = {
+            int(c["id"]): ClusterRecord.model_validate(c)
+            for c in raw.get("clusters", [])
+        }
+        self.locked_grid = {
+            k: LockedCell.model_validate(v)
+            for k, v in raw.get("locked_grid", {}).items()
+        }
+        last_s = raw.get("last_solve")
+        self.last_solve = SolveResponse.model_validate(last_s) if last_s else None
+        self.reference_board_url = raw.get("reference_board_url") or None
+        self._last_mtime_ns = st.st_mtime_ns
+
+    def _sync_from_disk_locked(self) -> None:
+        if not self.state_path.exists():
+            return
+        try:
+            mtime_ns = self.state_path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime_ns != self._last_mtime_ns:
+            self._load_from_disk_locked()
+
     def load(self) -> None:
-        with self._lock:
-            if not self.state_path.exists():
-                return
-            try:
-                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                return
-            self.next_batch_id = int(raw.get("next_batch_id", 1))
-            self.next_piece_id = int(raw.get("next_piece_id", 1))
-            self.next_cluster_id = int(raw.get("next_cluster_id", 1))
-            self.batches = {
-                int(b["id"]): BatchRecord.model_validate(b)
-                for b in raw.get("batches", [])
-            }
-            self.pieces = {
-                int(p["id"]): PieceRecord.model_validate(p)
-                for p in raw.get("pieces", [])
-            }
-            self.clusters = {
-                int(c["id"]): ClusterRecord.model_validate(c)
-                for c in raw.get("clusters", [])
-            }
-            self.locked_grid = {
-                k: LockedCell.model_validate(v)
-                for k, v in raw.get("locked_grid", {}).items()
-            }
-            last_s = raw.get("last_solve")
-            self.last_solve = SolveResponse.model_validate(last_s) if last_s else None
+        with self._lock, self._file_lock.acquire():
+            self._load_from_disk_locked()
 
     def _save_locked(self) -> None:
-        """Atomically persist state.json. Caller must hold self._lock."""
+        """Atomically persist state.json. Caller must hold self._lock and self._file_lock."""
         self.ensure_dirs()
         payload = {
             "next_batch_id": self.next_batch_id,
@@ -100,20 +158,54 @@ class SessionStore:
             "clusters": [c.model_dump() for c in sorted(self.clusters.values(), key=lambda x: x.id)],
             "locked_grid": {k: v.model_dump() for k, v in self.locked_grid.items()},
             "last_solve": self.last_solve.model_dump() if self.last_solve else None,
+            "reference_board_url": self.reference_board_url,
         }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.state_path)
+        try:
+            self._last_mtime_ns = self.state_path.stat().st_mtime_ns
+        except OSError:
+            self._last_mtime_ns = -1
 
     def get_state(self) -> StateResponse:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             return StateResponse(
                 batches=sorted(self.batches.values(), key=lambda x: x.id),
                 pieces=sorted(self.pieces.values(), key=lambda x: x.id),
                 locked_grid=dict(self.locked_grid),
                 last_solve=self.last_solve,
                 clusters=sorted(self.clusters.values(), key=lambda x: x.id),
+                reference_board_url=self.reference_board_url,
             )
+
+    def set_reference_board(self, img_bgr: np.ndarray, max_dim: int = 1800) -> str:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            self.ensure_dirs()
+            h, w = img_bgr.shape[:2]
+            if max(h, w) > max_dim:
+                scale = max_dim / float(max(h, w))
+                img_bgr = cv2.resize(
+                    img_bgr,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            cv2.imwrite(str(self.reference_path), img_bgr, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            ts = int(datetime.now(timezone.utc).timestamp() * 1000)
+            self.reference_board_url = f"/session_data/reference_board.jpg?v={ts}"
+            self._save_locked()
+            return self.reference_board_url
+
+    def delete_reference_board(self) -> bool:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
+            existed = self.reference_path.exists() or self.reference_board_url is not None
+            self.reference_path.unlink(missing_ok=True)
+            self.reference_board_url = None
+            self._save_locked()
+            return existed
 
     def _extract_and_store_batch(
         self, batch_id: int, img_bgr: np.ndarray, segment_params: SegmentParams, save_orig: bool
@@ -235,7 +327,8 @@ class SessionStore:
     def add_batch(
         self, img_bgr: np.ndarray, segment_params: SegmentParams
     ) -> tuple[BatchRecord, list[PieceRecord]]:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             batch_id = self.next_batch_id
             self.next_batch_id += 1
             return self._extract_and_store_batch(batch_id, img_bgr, segment_params, save_orig=True)
@@ -243,7 +336,8 @@ class SessionStore:
     def resegment_batch(
         self, batch_id: int, segment_params: SegmentParams
     ) -> tuple[BatchRecord, list[PieceRecord]] | None:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             old_batch = self.batches.get(batch_id)
             if old_batch is None:
                 return None
@@ -329,7 +423,8 @@ class SessionStore:
     def promote_cluster(
         self, batch_id: int, req: PromoteClusterRequest
     ) -> PromoteClusterResponse | None:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             batch = self.batches.get(batch_id)
             if batch is None:
                 return None
@@ -405,7 +500,8 @@ class SessionStore:
             return PromoteClusterResponse(batch=batch, cluster=cluster, new_pieces=new_pieces)
 
     def create_manual_cluster(self, req: CreateClusterRequest) -> ClusterRecord:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             if len(req.members) < 2:
                 raise ValueError("Cụm cần ít nhất 2 mảnh")
             seen_pids: set[int] = set()
@@ -450,7 +546,8 @@ class SessionStore:
             return cluster
 
     def delete_cluster(self, cluster_id: int) -> bool:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             cluster = self.clusters.pop(cluster_id, None)
             if cluster is None:
                 return False
@@ -475,7 +572,8 @@ class SessionStore:
             return True
 
     def delete_batch(self, batch_id: int) -> bool:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             batch = self.batches.pop(batch_id, None)
             if batch is None:
                 return False
@@ -496,7 +594,8 @@ class SessionStore:
             return True
 
     def update_piece_edges(self, piece_id: int, edge_types: list[int]) -> PieceRecord | None:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             piece = self.pieces.get(piece_id)
             if piece is None:
                 return None
@@ -506,7 +605,8 @@ class SessionStore:
             return piece
 
     def delete_piece(self, piece_id: int) -> bool:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             piece = self.pieces.pop(piece_id, None)
             if piece is None:
                 return False
@@ -529,7 +629,8 @@ class SessionStore:
             return True
 
     def set_grid_lock(self, req: LockGridRequest) -> dict[str, LockedCell]:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             key = f"{req.row},{req.col}"
             if not req.locked or req.piece_id is None:
                 self.locked_grid.pop(key, None)
@@ -561,7 +662,8 @@ class SessionStore:
             return dict(self.locked_grid)
 
     def clear_locks(self) -> dict[str, LockedCell]:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             self.locked_grid = {}
             if self.last_solve is not None:
                 for cell in self.last_solve.cells:
@@ -571,6 +673,7 @@ class SessionStore:
             return {}
 
     def save_solve(self, result: SolveResponse) -> None:
-        with self._lock:
+        with self._lock, self._file_lock.acquire():
+            self._sync_from_disk_locked()
             self.last_solve = result
             self._save_locked()

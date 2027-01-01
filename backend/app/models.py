@@ -183,6 +183,10 @@ class GridCell(BaseModel):
 class SolveRequest(BaseModel):
     mode: Literal["auto", "border_only", "grid_2d"] = "auto"
     target_cols: int | None = Field(default=None, ge=1, le=200)
+    w_shape: float = Field(default=0.7, ge=0.0, le=1.0)
+    w_color: float = Field(default=0.3, ge=0.0, le=1.0)
+    length_tol: float = Field(default=0.12, ge=0.02, le=0.5)
+    beam_width: int = Field(default=10, ge=1, le=50)
 
 
 class SolveResponse(BaseModel):
@@ -245,6 +249,7 @@ class StateResponse(BaseModel):
     locked_grid: dict[str, LockedCell]
     last_solve: SolveResponse | None = None
     clusters: list[ClusterRecord] = Field(default_factory=list)
+    reference_board_url: str | None = None
 
 
 class BatchUploadResponse(BaseModel):

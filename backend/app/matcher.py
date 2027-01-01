@@ -7,13 +7,16 @@ from .models import PieceRecord
 
 def build_cost_matrix(
     pieces: list[PieceRecord],
+    w_shape: float = 0.7,
+    w_color: float = 0.3,
+    length_tol: float = 0.12,
 ) -> tuple[np.ndarray, np.ndarray, dict[tuple[int, int], int]]:
     """
     Step 4: Pairwise compatibility matrix Cost[eA, eB] and Best Buddies detection.
-    - Hard filter: opposite Tab/Blank types, length difference <= 10%, different pieces.
+    - Hard filter: opposite Tab/Blank types, length difference <= length_tol, different pieces.
     - D_shape: RMSE after reversing eB and rotating 180 deg (x' = L_B - x, y' = -y).
     - D_color: mean CIELAB Delta-E against reversed colors_B.
-    - Normalized by std across valid pairs: Cost = 0.7 * norm_shape + 0.3 * norm_color.
+    - Normalized by std across valid pairs: Cost = w_shape * norm_shape + w_color * norm_color.
     - Best Buddies (mutual argmin) get 0.75x reward multiplier.
     """
     edge_to_idx: dict[tuple[int, int], int] = {}
@@ -54,7 +57,7 @@ def build_cost_matrix(
             if type_a + type_b != 0:
                 continue
             max_len = max(len_a, len_b, 1e-6)
-            if abs(len_a - len_b) / max_len > 0.12:
+            if abs(len_a - len_b) / max_len > length_tol:
                 continue
 
             # Reverse eB and rotate 180 deg: (x', y') = (L_B - x, -y)
@@ -86,9 +89,15 @@ def build_cost_matrix(
         if std_color < 1e-6:
             std_color = float(np.mean(valid_color)) if float(np.mean(valid_color)) > 1e-6 else 1.0
 
+        w_sum = float(w_shape) + float(w_color)
+        if w_sum <= 1e-9:
+            ws, wc = 0.7, 0.3
+        else:
+            ws, wc = float(w_shape) / w_sum, float(w_color) / w_sum
+
         cost_matrix[valid_mask] = (
-            0.7 * (raw_shape[valid_mask] / std_shape)
-            + 0.3 * (raw_color[valid_mask] / std_color)
+            ws * (raw_shape[valid_mask] / std_shape)
+            + wc * (raw_color[valid_mask] / std_color)
         )
 
     # Best Buddies detection

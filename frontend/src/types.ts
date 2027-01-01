@@ -155,6 +155,7 @@ export interface StateResponse {
   locked_grid: Record<string, LockedCell>
   last_solve: SolveResponse | null
   clusters?: ClusterRecord[]
+  reference_board_url?: string | null
 }
 
 export interface BatchUploadResponse {

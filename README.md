@@ -48,8 +48,50 @@ Mở **2 cửa sổ terminal** song song:
 ## Kiểm thử Backend
 
 ```powershell
-cd backend; .\.venv\Scripts\pytest tests/test_pipeline.py -v
+cd backend; .\.venv\Scripts\pytest tests/ -v
 ```
+
+## MCP Server (FastMCP `stdio` — Visual Tie-Breaker & Auto-QA)
+
+Kết nối trực tiếp Multimodal LLM (trên PC) vào kho dữ liệu `./session_data/` (hoặc VPS qua HTTPS + cookie auth 7 ngày) bằng 16 Tools, 2 Resources và 3 Prompts:
+
+- **Chế độ Local (đọc trực tiếp `session_data/`, đồng bộ an toàn qua `state.lock`):**
+
+```json
+{
+  "mcpServers": {
+    "skysolver": {
+      "command": "D:/2027/jig-solver/backend/.venv/Scripts/python.exe",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "D:/2027/jig-solver/backend",
+      "env": {
+        "SKYSOLVER_DATA_DIR": "D:/2027/jig-solver/backend/session_data"
+      }
+    }
+  }
+}
+```
+
+- **Chế độ Remote VPS (`https://jigsolver.mtris.ggff.net`):**
+
+```json
+{
+  "mcpServers": {
+    "skysolver": {
+      "command": "D:/2027/jig-solver/backend/.venv/Scripts/python.exe",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "D:/2027/jig-solver/backend",
+      "env": {
+        "SKYSOLVER_API_URL": "https://jigsolver.mtris.ggff.net",
+        "SKYSOLVER_AUTH_USER": "admin",
+        "SKYSOLVER_AUTH_PASSWORD": "<YOUR_PASSWORD>"
+      }
+    }
+  }
+}
+```
+
+- **Ảnh tranh mẫu (Reference Board):** Có thể chụp/upload trực tiếp trên **Tab 1 (Quét Khay)** trong PWA Android bằng nút **"Chụp / Đặt làm ảnh mẫu"**, hoặc gọi MCP tool `set_reference_board` / `get_reference_board`.
 
 ## Deploy trên VPS (Docker + Tailscale Private)
 

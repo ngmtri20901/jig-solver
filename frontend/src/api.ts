@@ -186,3 +186,19 @@ export async function searchPieces(req: SearchRequest): Promise<SearchResultItem
     })
   )
 }
+
+export async function uploadReferenceBoard(
+  file: File
+): Promise<{ reference_board_url: string }> {
+  const form = new FormData()
+  form.append('file', file)
+  return handleJson<{ reference_board_url: string }>(
+    await fetch('/api/reference-board', { method: 'POST', body: form })
+  )
+}
+
+export async function deleteReferenceBoard(): Promise<{ deleted: boolean }> {
+  return handleJson<{ deleted: boolean }>(
+    await fetch('/api/reference-board', { method: 'DELETE' })
+  )
+}
